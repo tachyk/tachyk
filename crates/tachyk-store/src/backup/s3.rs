@@ -8,7 +8,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::BackupError;
@@ -215,6 +215,11 @@ pub struct S3ClientConfig {
     pub force_path_style: Option<bool>,
     /// Request timeout.
     pub timeout: Duration,
+    /// Optional PEM bundle with additional CA certificates trusted for HTTPS S3
+    /// endpoints, for example a private or self-signed CA. The certificates are
+    /// trusted in addition to the built-in webpki roots and the operating system
+    /// trust store. Certificate and hostname verification always stay enabled.
+    pub ca_file: Option<PathBuf>,
 }
 
 impl Default for S3ClientConfig {
@@ -224,8 +229,164 @@ impl Default for S3ClientConfig {
             region: "us-east-1".to_string(),
             force_path_style: None,
             timeout: Duration::from_secs(120),
+            ca_file: None,
         }
     }
+}
+
+/// Object Lock retention mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ObjectLockMode {
+    /// Retention can be shortened or removed by users with special permission.
+    Governance,
+    /// Retention cannot be shortened or removed by anyone until it expires.
+    Compliance,
+}
+
+impl ObjectLockMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Governance => "GOVERNANCE",
+            Self::Compliance => "COMPLIANCE",
+        }
+    }
+
+    /// Parses `GOVERNANCE` or `COMPLIANCE` (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, BackupError> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "GOVERNANCE" => Ok(Self::Governance),
+            "COMPLIANCE" => Ok(Self::Compliance),
+            other => Err(BackupError::InvalidRetention(format!(
+                "unsupported object lock mode '{other}' (expected GOVERNANCE or COMPLIANCE)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for ObjectLockMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Object Lock retention applied to newly uploaded backup objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectLockRetention {
+    pub mode: ObjectLockMode,
+    /// Retain-until timestamp in Unix seconds (UTC).
+    pub retain_until_unix_secs: u64,
+}
+
+impl ObjectLockRetention {
+    /// Retention ending `days` days after `now_unix_secs`.
+    pub fn for_days(mode: ObjectLockMode, days: u32, now_unix_secs: u64) -> Self {
+        Self {
+            mode,
+            retain_until_unix_secs: now_unix_secs.saturating_add(u64::from(days) * 86_400),
+        }
+    }
+
+    /// Retain-until timestamp formatted as `YYYY-MM-DDTHH:MM:SSZ`.
+    pub fn retain_until_rfc3339(&self) -> String {
+        let (y, m, d, hh, mm, ss) = unix_secs_to_utc(self.retain_until_unix_secs);
+        format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+    }
+}
+
+/// Object Lock state reported by `HEAD` on an object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectLockStatus {
+    pub mode: Option<String>,
+    pub retain_until: Option<String>,
+    pub legal_hold: bool,
+}
+
+impl ObjectLockStatus {
+    /// True when a retention period is still active at `now_unix_secs` or a legal hold is on.
+    pub fn is_locked_at(&self, now_unix_secs: u64) -> bool {
+        if self.legal_hold {
+            return true;
+        }
+        match self.retain_until.as_deref() {
+            Some(until) => match super::retention::parse_utc_timestamp(until) {
+                Some(t) => t > now_unix_secs,
+                // Unparseable retention date: assume locked rather than risk deletion.
+                None => true,
+            },
+            None => false,
+        }
+    }
+}
+
+/// Base64-encoded MD5 digest of `data` for the `Content-MD5` header.
+///
+/// MD5 is used only as the transport integrity checksum required by the S3
+/// Object Lock upload API, never for security decisions.
+pub(crate) fn content_md5_base64(data: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(md5(data))
+}
+
+/// MD5 digest (RFC 1321).
+fn md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, w) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
 }
 
 /// Metadata returned by S3 `ListObjectsV2`.
@@ -235,6 +396,65 @@ pub struct S3Object {
     pub size_bytes: u64,
     pub last_modified: String,
     pub etag: Option<String>,
+}
+
+/// Operating system CA bundle locations, checked in order when `SSL_CERT_FILE`
+/// is not set.
+const SYSTEM_CA_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// Reads a PEM bundle and returns every certificate in it.
+fn load_ca_bundle(path: &Path) -> Result<Vec<reqwest::Certificate>, BackupError> {
+    let pem = fs::read(path).map_err(|e| {
+        BackupError::S3(format!("failed to read S3 CA file {}: {e}", path.display()))
+    })?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+        BackupError::S3(format!(
+            "failed to parse S3 CA file {} as PEM certificates: {e}",
+            path.display()
+        ))
+    })?;
+    if certs.is_empty() {
+        return Err(BackupError::S3(format!(
+            "S3 CA file {} contains no PEM certificates",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
+/// Loads CA certificates from the operating system trust store so that private
+/// CAs installed by the administrator are honored. Missing or unreadable stores
+/// are ignored; the built-in webpki roots remain trusted either way.
+fn system_root_certificates() -> Vec<reqwest::Certificate> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(file) = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(file));
+    }
+    if let Some(dir) = std::env::var_os("SSL_CERT_DIR").filter(|v| !v.is_empty())
+        && let Ok(entries) = fs::read_dir(PathBuf::from(dir))
+    {
+        paths.extend(entries.flatten().map(|e| e.path()));
+    }
+    if paths.is_empty()
+        && let Some(bundle) = SYSTEM_CA_BUNDLES.iter().find(|p| Path::new(p).is_file())
+    {
+        paths.push(PathBuf::from(bundle));
+    }
+    let mut certs = Vec::new();
+    for path in paths {
+        if let Ok(pem) = fs::read(&path)
+            && let Ok(mut parsed) = reqwest::Certificate::from_pem_bundle(&pem)
+        {
+            certs.append(&mut parsed);
+        }
+    }
+    certs
 }
 
 /// Pure-Rust S3-compatible SigV4 client.
@@ -258,8 +478,16 @@ impl fmt::Debug for S3Client {
 
 impl S3Client {
     pub fn new(config: S3ClientConfig, credentials: S3Credentials) -> Result<Self, BackupError> {
-        let http = reqwest::Client::builder()
-            .timeout(config.timeout)
+        let mut builder = reqwest::Client::builder().timeout(config.timeout);
+        for cert in system_root_certificates() {
+            builder = builder.add_root_certificate(cert);
+        }
+        if let Some(ca_file) = config.ca_file.as_deref() {
+            for cert in load_ca_bundle(ca_file)? {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let http = builder
             .build()
             .map_err(|e| BackupError::S3(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
@@ -366,6 +594,167 @@ impl S3Client {
             let err_body = resp.text().await.unwrap_or_default();
             return Err(BackupError::S3(format!(
                 "S3 DELETE {bucket}/{key} returned HTTP {status}: {}",
+                truncate_error(&err_body)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Sends a signed request for `bucket`/`key` with an optional subresource query
+    /// (for example `object-lock` or `retention`) and returns `(status, headers, body)`.
+    async fn request_raw(
+        &self,
+        method: &str,
+        bucket: &str,
+        key: &str,
+        subresource: Option<&str>,
+    ) -> Result<(reqwest::StatusCode, HeaderMap, String), BackupError> {
+        let (base_url, host, canonical_uri) = self.build_url(bucket, key)?;
+        let mut query = BTreeMap::new();
+        if let Some(sub) = subresource {
+            query.insert(sub.to_string(), String::new());
+        }
+        let url = if query.is_empty() {
+            base_url
+        } else {
+            format!("{base_url}?{}", encode_canonical_query(&query))
+        };
+        let headers = self.sign_request(
+            method,
+            &host,
+            &canonical_uri,
+            &query,
+            &[],
+            None,
+            SystemTime::now(),
+        )?;
+        let builder = match method {
+            "HEAD" => self.http.head(&url),
+            _ => self.http.get(&url),
+        };
+        let resp = builder
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| BackupError::S3(format!("{method} {url} failed: {e}")))?;
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        let body = resp.text().await.unwrap_or_default();
+        Ok((status, resp_headers, body))
+    }
+
+    /// Returns `true` when the bucket has S3 Object Lock enabled
+    /// (`GET /<bucket>?object-lock`).
+    pub async fn bucket_object_lock_enabled(&self, bucket: &str) -> Result<bool, BackupError> {
+        let (status, _, body) = self
+            .request_raw("GET", bucket, "", Some("object-lock"))
+            .await?;
+        if status.is_success() {
+            let enabled = extract_xml_tag(&body, "ObjectLockEnabled")
+                .map(|v| v.trim().eq_ignore_ascii_case("Enabled"))
+                // Some S3-compatible servers return an empty configuration document
+                // for lock-enabled buckets; a successful response without an explicit
+                // "Disabled" marker is treated as enabled.
+                .unwrap_or(!body.contains("Disabled"));
+            return Ok(enabled);
+        }
+        if status.as_u16() == 404
+            || body.contains("ObjectLockConfigurationNotFoundError")
+            || body.contains("ObjectLockConfigurationNotFound")
+        {
+            return Ok(false);
+        }
+        Err(BackupError::S3(format!(
+            "S3 GET {bucket}?object-lock returned HTTP {status}: {}",
+            truncate_error(&body)
+        )))
+    }
+
+    /// Fails with a clear error when `bucket` does not have Object Lock enabled.
+    pub async fn ensure_bucket_object_lock(&self, bucket: &str) -> Result<(), BackupError> {
+        if self.bucket_object_lock_enabled(bucket).await? {
+            Ok(())
+        } else {
+            Err(BackupError::ObjectLockNotEnabled(bucket.to_string()))
+        }
+    }
+
+    /// Reads the Object Lock state of the current version of an object via `HEAD`.
+    pub async fn object_lock_status(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<ObjectLockStatus, BackupError> {
+        let (status, headers, body) = self.request_raw("HEAD", bucket, key, None).await?;
+        if !status.is_success() {
+            if status.as_u16() == 404 {
+                return Ok(ObjectLockStatus::default());
+            }
+            return Err(BackupError::S3(format!(
+                "S3 HEAD {bucket}/{key} returned HTTP {status}: {}",
+                truncate_error(&body)
+            )));
+        }
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        Ok(ObjectLockStatus {
+            mode: header("x-amz-object-lock-mode"),
+            retain_until: header("x-amz-object-lock-retain-until-date"),
+            legal_hold: header("x-amz-object-lock-legal-hold")
+                .is_some_and(|v| v.eq_ignore_ascii_case("ON")),
+        })
+    }
+
+    /// Uploads an object with an Object Lock retention period
+    /// (`x-amz-object-lock-mode`, `x-amz-object-lock-retain-until-date`).
+    ///
+    /// A `Content-MD5` header is included because S3 requires `Content-MD5` or a
+    /// checksum header on uploads that configure Object Lock retention.
+    pub async fn put_object_with_lock(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        lock: &ObjectLockRetention,
+    ) -> Result<(), BackupError> {
+        let (url, host, canonical_uri) = self.build_url(bucket, key)?;
+        let query = BTreeMap::new();
+        let extra = vec![
+            ("content-md5", content_md5_base64(&body)),
+            ("x-amz-object-lock-mode", lock.mode.as_str().to_string()),
+            (
+                "x-amz-object-lock-retain-until-date",
+                lock.retain_until_rfc3339(),
+            ),
+        ];
+        let headers = self.sign_request_with_headers(
+            "PUT",
+            &host,
+            &canonical_uri,
+            &query,
+            &body,
+            Some(content_type),
+            &extra,
+            SystemTime::now(),
+        )?;
+        let resp = self
+            .http
+            .put(&url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| BackupError::S3(format!("PUT {key} failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(BackupError::S3(format!(
+                "S3 PUT {bucket}/{key} with object lock returned HTTP {status}: {}",
                 truncate_error(&err_body)
             )));
         }
@@ -491,15 +880,44 @@ impl S3Client {
         content_type: Option<&str>,
         now: SystemTime,
     ) -> Result<HeaderMap, BackupError> {
+        self.sign_request_with_headers(
+            method,
+            host,
+            canonical_uri,
+            query,
+            payload,
+            content_type,
+            &[],
+            now,
+        )
+    }
+
+    /// Like [`Self::sign_request`], additionally signing the given extra headers
+    /// (for example `content-md5` or `x-amz-object-lock-*`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sign_request_with_headers(
+        &self,
+        method: &str,
+        host: &str,
+        canonical_uri: &str,
+        query: &BTreeMap<String, String>,
+        payload: &[u8],
+        content_type: Option<&str>,
+        extra_headers: &[(&str, String)],
+        now: SystemTime,
+    ) -> Result<HeaderMap, BackupError> {
         let (amz_date, date_stamp) = format_amz_timestamps(now);
         let payload_hash = sha256_hex(payload);
 
-        let mut canonical_headers_map: BTreeMap<&str, String> = BTreeMap::new();
-        canonical_headers_map.insert("host", host.to_string());
-        canonical_headers_map.insert("x-amz-content-sha256", payload_hash.clone());
-        canonical_headers_map.insert("x-amz-date", amz_date.clone());
+        let mut canonical_headers_map: BTreeMap<String, String> = BTreeMap::new();
+        canonical_headers_map.insert("host".to_string(), host.to_string());
+        canonical_headers_map.insert("x-amz-content-sha256".to_string(), payload_hash.clone());
+        canonical_headers_map.insert("x-amz-date".to_string(), amz_date.clone());
         if let Some(tok) = self.credentials.session_token() {
-            canonical_headers_map.insert("x-amz-security-token", tok.to_string());
+            canonical_headers_map.insert("x-amz-security-token".to_string(), tok.to_string());
+        }
+        for (k, v) in extra_headers {
+            canonical_headers_map.insert(k.to_ascii_lowercase(), v.trim().to_string());
         }
 
         let mut canonical_headers = String::new();
@@ -509,7 +927,7 @@ impl S3Client {
             canonical_headers.push(':');
             canonical_headers.push_str(v.trim());
             canonical_headers.push('\n');
-            signed_headers_list.push(*k);
+            signed_headers_list.push(k.as_str());
         }
         let signed_headers = signed_headers_list.join(";");
         let canonical_qs = encode_canonical_query(query);
@@ -566,6 +984,13 @@ impl S3Client {
                 HeaderValue::from_str(ct)
                     .map_err(|e| BackupError::S3(format!("invalid content-type header: {e}")))?,
             );
+        }
+        for (k, v) in extra_headers {
+            let name = HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes())
+                .map_err(|e| BackupError::S3(format!("invalid header name {k}: {e}")))?;
+            let value = HeaderValue::from_str(v.trim())
+                .map_err(|e| BackupError::S3(format!("invalid {k} header: {e}")))?;
+            headers.insert(name, value);
         }
         headers.insert(
             AUTHORIZATION,
@@ -730,4 +1155,23 @@ fn xml_unescape(s: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+}
+
+#[cfg(test)]
+mod md5_tests {
+    use super::content_md5_base64;
+
+    #[test]
+    fn content_md5_matches_rfc_1321_vectors() {
+        assert_eq!(content_md5_base64(b""), "1B2M2Y8AsgTpgAmY7PhCfg==");
+        assert_eq!(content_md5_base64(b"abc"), "kAFQmDzST7DWlj99KOF/cg==");
+        assert_eq!(
+            content_md5_base64(b"The quick brown fox jumps over the lazy dog"),
+            "nhB9nTcrtoJr2B01QqQZ1g=="
+        );
+        assert_eq!(
+            content_md5_base64(&[b'x'; 1000]),
+            "OYUz1IER6fZksfZMsQxLYw=="
+        );
+    }
 }

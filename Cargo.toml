@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["infra/runner-controller"]
 members = [
     "crates/tachyk-wal",
     "crates/tachyk-store",
@@ -15,13 +16,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 aws-lc-rs = "1"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
@@ -34,7 +35,7 @@ hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "http1", "http2"] }
 io-uring = "0.7"
 libc = "0.2"
-mimalloc = "0.1"
+mimalloc = "3.7"
 parking_lot = "0.13"
 rcgen = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

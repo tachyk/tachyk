@@ -11,7 +11,6 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{Ordering, compiler_fence};
 use thiserror::Error;
 
 /// Length in bytes of an AES-256 Data Encryption Key or Key Encryption Key.
@@ -35,147 +34,48 @@ pub enum KmsError {
     Provider(String),
 }
 
-enum KeyStorage {
-    #[cfg(target_os = "linux")]
-    Mmap {
-        ptr: *mut u8,
-        len: usize,
-        locked: bool,
-        dontdump: bool,
-    },
-    Heap(Box<[u8; KEY_LEN]>),
-}
-
-// SAFETY: `KeyStorage::Mmap` exclusively owns its private anonymous `mmap` page
-// and never aliases it with another instance.
-unsafe impl Send for KeyStorage {}
-// SAFETY: Shared references only read the immutable key bytes inside the owned page.
-unsafe impl Sync for KeyStorage {}
-
-/// 256-bit symmetric key material backed by hardened memory (`MADV_DONTDUMP` +
-/// best-effort `mlock` on Linux) and securely zeroized on drop.
-pub struct ZeroizingKey(KeyStorage);
+/// 256-bit symmetric key material backed by hardened memory and securely zeroized on drop.
+///
+/// Storage is chosen by [`crate::secret_memory`]: `memfd_secret(2)` pages removed from the
+/// kernel direct map when available (roadmap 3.4), otherwise the roadmap 1.6 page-aligned
+/// anonymous `mmap` with `MADV_DONTDUMP` and best-effort `mlock`.
+pub struct ZeroizingKey(crate::secret_memory::SecretMemory);
 
 impl ZeroizingKey {
-    /// Allocates hardened storage for `bytes`, applies `MADV_DONTDUMP` and best-effort
-    /// `mlock` on Linux (degrading gracefully when `RLIMIT_MEMLOCK` refuses locking),
-    /// and wipes the caller's stack copy.
+    /// Allocates hardened storage for `bytes` and wipes the caller's stack copy.
     pub fn new(mut bytes: [u8; KEY_LEN]) -> Self {
-        let storage = Self::alloc_hardened(&bytes);
-        Self::zeroize_slice(&mut bytes);
+        let storage = crate::secret_memory::SecretMemory::from_slice(&bytes);
+        crate::secret_memory::zeroize_slice(&mut bytes);
         Self(storage)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn alloc_hardened(bytes: &[u8; KEY_LEN]) -> KeyStorage {
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let len = if page_size > 0 {
-            (page_size as usize).max(KEY_LEN)
-        } else {
-            4096
-        };
-        // SAFETY: Anonymous private RW mapping of a single page with no file descriptor.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED || raw.is_null() {
-            return KeyStorage::Heap(Box::new(*bytes));
-        }
-        let ptr = raw.cast::<u8>();
-        // SAFETY: `ptr` is page-aligned and valid for `len` bytes.
-        let dontdump = unsafe { libc::madvise(raw, len, libc::MADV_DONTDUMP) == 0 };
-        // Best-effort mlock: never fail or panic under restricted RLIMIT_MEMLOCK.
-        let locked = unsafe { libc::mlock(raw, len) == 0 };
-        // SAFETY: `len >= KEY_LEN` and `ptr` does not overlap `bytes`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, KEY_LEN);
-        }
-        KeyStorage::Mmap {
-            ptr,
-            len,
-            locked,
-            dontdump,
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn alloc_hardened(bytes: &[u8; KEY_LEN]) -> KeyStorage {
-        KeyStorage::Heap(Box::new(*bytes))
-    }
-
-    fn zeroize_slice(slice: &mut [u8]) {
-        for b in slice {
-            // SAFETY: `b` is a valid, aligned mutable reference to a u8.
-            unsafe {
-                std::ptr::write_volatile(b, 0);
-            }
-        }
-        compiler_fence(Ordering::SeqCst);
     }
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
-        match &self.0 {
-            #[cfg(target_os = "linux")]
-            KeyStorage::Mmap { ptr, .. } => {
-                // SAFETY: `ptr` is valid for at least `KEY_LEN` initialized bytes for the lifetime of `self`.
-                unsafe { &*(*ptr).cast::<[u8; KEY_LEN]>() }
-            }
-            KeyStorage::Heap(buf) => buf,
-        }
+        self.0
+            .as_slice()
+            .try_into()
+            .expect("ZeroizingKey storage always holds KEY_LEN bytes")
     }
 
-    /// Returns `true` if the underlying key page is pinned in RAM via `mlock(2)`.
+    /// Returns `true` if the underlying key storage is pinned in RAM (`mlock(2)` or `memfd_secret`).
     pub fn is_mlocked(&self) -> bool {
-        match &self.0 {
-            #[cfg(target_os = "linux")]
-            KeyStorage::Mmap { locked, .. } => *locked,
-            KeyStorage::Heap(_) => false,
-        }
+        self.0.is_locked()
     }
 
-    /// Returns `true` if the underlying key page is excluded from core dumps via `MADV_DONTDUMP`.
+    /// Returns `true` if the underlying key storage is excluded from core dumps.
     pub fn is_dontdump(&self) -> bool {
-        match &self.0 {
-            #[cfg(target_os = "linux")]
-            KeyStorage::Mmap { dontdump, .. } => *dontdump,
-            KeyStorage::Heap(_) => false,
-        }
+        self.0.is_dontdump()
     }
-}
 
-impl Drop for ZeroizingKey {
-    fn drop(&mut self) {
-        match &mut self.0 {
-            #[cfg(target_os = "linux")]
-            KeyStorage::Mmap {
-                ptr, len, locked, ..
-            } => {
-                // SAFETY: `ptr` is valid and writable for `KEY_LEN` bytes.
-                let slice = unsafe { std::slice::from_raw_parts_mut(*ptr, KEY_LEN) };
-                Self::zeroize_slice(slice);
-                if *locked {
-                    // SAFETY: `ptr` was locked with `mlock(ptr, len)`.
-                    unsafe {
-                        let _ = libc::munlock((*ptr).cast::<libc::c_void>(), *len);
-                    }
-                }
-                // SAFETY: `ptr` was allocated by `mmap` with length `len`.
-                unsafe {
-                    let _ = libc::munmap((*ptr).cast::<libc::c_void>(), *len);
-                }
-            }
-            KeyStorage::Heap(buf) => {
-                Self::zeroize_slice(buf.as_mut_slice());
-            }
-        }
+    /// Backend that stores this key.
+    pub fn backend(&self) -> crate::secret_memory::SecretMemoryBackend {
+        self.0.backend()
+    }
+
+    /// Address of the key bytes, for tests that inspect `/proc/self/maps`.
+    #[doc(hidden)]
+    pub fn expose_addr(&self) -> usize {
+        self.0.expose_addr()
     }
 }
 

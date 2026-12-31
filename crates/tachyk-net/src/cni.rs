@@ -358,6 +358,17 @@ impl IpamAllocator {
         Err(CniError::SubnetExhausted)
     }
 
+    /// Marks `ip` as in use without binding it to a container id.
+    ///
+    /// Used after an agent restart to reserve addresses that live pod network
+    /// namespaces still hold, so a new pod never receives a duplicate address.
+    pub fn reserve(&self, ip: Ipv4Addr) {
+        let v = u32::from(ip);
+        if (self.host_start..=self.host_end).contains(&v) {
+            self.leases.lock().used.insert(v);
+        }
+    }
+
     pub fn release(&self, container_id: &str) -> Option<Ipv4Addr> {
         let mut st = self.leases.lock();
         let ip = st.by_container.remove(container_id)?;

@@ -1,5 +1,7 @@
 # Kubernetes Secrets Encryption at Rest
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk` encrypts Kubernetes `Secret` objects (and any additional configured resource prefixes) at rest using pure-Rust envelope encryption before values are persisted to `tachyk-store`, WAL segments, or snapshots.
 
 ## Architecture
@@ -10,12 +12,20 @@
    ```text
    tachyk:enc:v1:<provider>:<key_id>:<cipher>:<b64_wrapped_dek>:<b64_nonce>:<b64_ciphertext>
    ```
-4. **Memory hygiene**: All 256-bit DEK and KEK buffers (`SecretKeyBytes`) are securely zeroized on drop using volatile writes and a `SeqCst` compiler fence.
+4. **Memory hygiene**: All 256-bit DEK and KEK buffers (`SecretKeyBytes`) are held in hardened secret memory (`memfd_secret(2)` pages when available, otherwise `mlock`ed `MADV_DONTDUMP` memory, which is weaker because it remains in the kernel direct map; the fallback is logged once and reported by `tachyk doctor`) and securely zeroized on drop (see [kernel tuning](kernel-tuning.md#10-memfd_secret-key-storage-roadmap-34)).
 5. **Pluggable `KmsProvider` backends**:
    - `LocalKekProvider`: Multi-key in-process KEK provider loaded from a standalone key file or a Kubernetes `EncryptionConfiguration` YAML/JSON file.
    - `KmsV2UnixSocketProvider`: Kubernetes KMS v2 compatible Unix domain socket provider with health checks (`status`) and a bounded zeroizing DEK cache.
 
 ## Quick Start
+
+In builds from the current source, `tachyk serve` enables AES-256-GCM Secrets
+encryption by default. If neither `--encryption-provider-config` nor
+`--secrets-encryption-key-file` is given, it generates
+`<data-dir>/secrets.key` (mode `0600`) on first start and reuses that key on
+later starts. Keep a secure copy of this key separately from your cluster data:
+encrypted Secrets cannot be read without it. Follow the steps below to use a key
+you generate yourself, an `EncryptionConfiguration`, or KMS v2 instead.
 
 ### 1. Generate a 256-bit KEK
 
@@ -35,7 +45,7 @@ Using a Kubernetes `EncryptionConfiguration` file (recommended for multi-key rot
 
 ```bash
 tachyk serve \
-  --k8s-http 127.0.0.1:6443 \
+  --k8s-http 127.0.0.1:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --encryption-provider-config /etc/tachyk/encryption-config.yaml
 ```
 
@@ -43,7 +53,7 @@ Or using a standalone 256-bit key file (or `TACHYK_SECRETS_ENCRYPTION_KEY_FILE`)
 
 ```bash
 tachyk serve \
-  --k8s-http 127.0.0.1:6443 \
+  --k8s-http 127.0.0.1:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --secrets-encryption-key-file /etc/tachyk/secrets-kek-v1.key
 ```
 

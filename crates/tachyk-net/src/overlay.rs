@@ -89,6 +89,12 @@ pub struct OverlayConfig {
     pub vxlan_parent: Option<String>,
     /// Optional local node pod CIDR used to derive deterministic VTEP MAC and gateway IP.
     pub local_pod_cidr: Option<String>,
+    /// Explicit overlay device MTU (`--overlay-mtu`); derived from the underlay when unset.
+    pub mtu_override: Option<u16>,
+    /// Whether the underlay toward peers uses IPv6 (larger encapsulation overhead).
+    pub underlay_ipv6: bool,
+    /// Optional agent callback adapting the MTU to the routes toward discovered peers.
+    pub track_peer_mtu: bool,
 }
 
 impl OverlayConfig {
@@ -104,6 +110,9 @@ impl OverlayConfig {
             wg_private_key_file: None,
             vxlan_parent: None,
             local_pod_cidr: None,
+            mtu_override: None,
+            underlay_ipv6: local_ip.is_ipv6(),
+            track_peer_mtu: false,
         }
     }
 
@@ -114,13 +123,17 @@ impl OverlayConfig {
         }
     }
 
-    /// Overlay MTU derived from the underlay MTU and the backend encapsulation overhead.
+    /// Encapsulation overhead of this backend on its underlay address family.
+    pub fn overhead(&self) -> u16 {
+        crate::mtu::MtuOverlayMode::from(self.backend).overhead(self.underlay_ipv6)
+    }
+
+    /// Overlay MTU: the explicit override when set, otherwise the underlay MTU
+    /// minus the backend encapsulation overhead. The result is never raised
+    /// above what fits into the underlay.
     pub fn overlay_mtu(&self) -> u16 {
-        let overhead = match self.backend {
-            OverlayBackend::Vxlan => VXLAN_OVERHEAD,
-            OverlayBackend::WireGuard => WIREGUARD_OVERHEAD,
-        };
-        self.host_mtu.saturating_sub(overhead).max(1280)
+        self.mtu_override
+            .unwrap_or_else(|| self.host_mtu.saturating_sub(self.overhead()))
     }
 
     pub fn device(&self) -> &'static str {
@@ -131,10 +144,7 @@ impl OverlayConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), OverlayError> {
-        let overhead = match self.backend {
-            OverlayBackend::Vxlan => VXLAN_OVERHEAD,
-            OverlayBackend::WireGuard => WIREGUARD_OVERHEAD,
-        };
+        let overhead = self.overhead();
         if self.host_mtu <= overhead {
             return Err(OverlayError::InvalidConfig(format!(
                 "host MTU {} is too small for overlay overhead {overhead}",
@@ -401,6 +411,29 @@ pub fn render_vxlan_plan(
                 "ip",
                 &["addr", "replace", &local_gw, "dev", dev],
             ));
+            // The VXLAN device survives agent and control-plane restarts. If the
+            // node's pod CIDR changed since the device was configured (for example
+            // after the control-plane state was wiped and CIDRs were handed out in
+            // a different order), the gateway address of the previous CIDR stays
+            // assigned. A remote gateway that is local to this host makes the
+            // route to that peer fail with EINVAL, and a route for the local CIDR
+            // left on the VXLAN device takes precedence over the pod bridge, so
+            // local pods become unreachable. Drop everything that belongs to a
+            // previous local CIDR.
+            device.push(OverlayCommand::new(
+                "ip",
+                &["addr", "prune-except", &local_gw, "dev", dev],
+            ));
+            device.push(
+                OverlayCommand::new("ip", &["route", "del", &local_cidr, "dev", dev])
+                    .tolerating("No such process"),
+            );
+            if let Some(local_mac) = vtep_mac_for_cidr(&local_cidr) {
+                device.push(OverlayCommand::new(
+                    "bridge",
+                    &["fdb", "prune-mac", &local_mac, "dev", dev],
+                ));
+            }
         }
     }
     device.push(OverlayCommand::new(
@@ -622,8 +655,79 @@ pub trait OverlayExecutor: Send {
 #[derive(Debug, Default)]
 pub struct LinuxExecutor;
 
+/// Removes every IPv4 address on `dev` except `keep` (`a.b.c.d/32`).
+fn prune_ipv4_addrs_except(dev: &str, keep: &str) -> Result<(), OverlayError> {
+    let out = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", dev])
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        // Device missing: nothing to prune.
+        return Ok(());
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut it = line.split_whitespace();
+        let mut cidr = None;
+        while let Some(tok) = it.next() {
+            if tok == "inet" {
+                cidr = it.next();
+                break;
+            }
+        }
+        if let Some(c) = cidr
+            && c != keep
+        {
+            let _ = Command::new("ip")
+                .args(["addr", "del", c, "dev", dev])
+                .stdin(Stdio::null())
+                .output();
+        }
+    }
+    Ok(())
+}
+
+/// Removes forwarding database entries for the local VTEP MAC that point to a
+/// remote underlay address. Such entries are left behind when the MAC that used
+/// to belong to a peer becomes the local node's MAC after a pod CIDR change.
+fn prune_fdb_for_local_mac(dev: &str, mac: &str) -> Result<(), OverlayError> {
+    let out = Command::new("bridge")
+        .args(["fdb", "show", "dev", dev])
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Ok(());
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.first().copied() != Some(mac) {
+            continue;
+        }
+        let dst = toks
+            .iter()
+            .position(|t| *t == "dst")
+            .and_then(|i| toks.get(i + 1));
+        if let Some(dst) = dst {
+            let _ = Command::new("bridge")
+                .args(["fdb", "del", mac, "dev", dev, "dst", dst])
+                .stdin(Stdio::null())
+                .output();
+        }
+    }
+    Ok(())
+}
+
 impl OverlayExecutor for LinuxExecutor {
     fn run(&mut self, cmd: &OverlayCommand) -> Result<(), OverlayError> {
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        match (cmd.program.as_str(), args.as_slice()) {
+            ("ip", ["addr", "prune-except", keep, "dev", dev]) => {
+                return prune_ipv4_addrs_except(dev, keep);
+            }
+            ("bridge", ["fdb", "prune-mac", mac, "dev", dev]) => {
+                return prune_fdb_for_local_mac(dev, mac);
+            }
+            _ => {}
+        }
         let out = Command::new(&cmd.program)
             .args(&cmd.args)
             .stdin(Stdio::null())
@@ -1040,6 +1144,17 @@ impl OverlayReconciler {
         peers: &[OverlayPeer],
         exec: &mut dyn OverlayExecutor,
     ) -> Result<OverlayDiff, OverlayError> {
+        if self.cfg.track_peer_mtu
+            && let Some(hook) = crate::mtu::peer_mtu_hook()
+        {
+            let ips: Vec<IpAddr> = peers
+                .iter()
+                .filter(|p| p.node_name != self.cfg.local_node)
+                .filter(|p| self.cfg.backend != OverlayBackend::Vxlan || p.endpoint_ip.is_ipv4())
+                .map(|p| p.endpoint_ip)
+                .collect();
+            hook(&mut self.cfg, &ips);
+        }
         let desired = self.render(peers)?;
         let diff = diff_plans(self.applied.as_ref(), &desired);
         if diff.is_empty() {
@@ -1226,6 +1341,9 @@ mod tests {
                 "ip link add tachyk-vxlan0 type vxlan id 1 local 10.0.0.1 dstport 4789 nolearning",
                 "ip link set tachyk-vxlan0 address 6e:74:0a:f4:00:00",
                 "ip addr replace 10.244.0.1/32 dev tachyk-vxlan0",
+                "ip addr prune-except 10.244.0.1/32 dev tachyk-vxlan0",
+                "ip route del 10.244.0.0/24 dev tachyk-vxlan0",
+                "bridge fdb prune-mac 6e:74:0a:f4:00:00 dev tachyk-vxlan0",
                 "ip link set tachyk-vxlan0 mtu 1450",
                 "ip link set tachyk-vxlan0 up",
             ]
@@ -1250,6 +1368,60 @@ mod tests {
             ]
         );
         assert_eq!(plan.removals["node-b"].len(), 4);
+    }
+
+    #[test]
+    fn vxlan_plan_drops_state_left_by_a_previous_local_pod_cidr() {
+        // Worker that previously owned 10.244.2.0/24 and now owns 10.244.1.0/24.
+        let mut cfg = vx_cfg();
+        cfg.local_node = "node-b".to_string();
+        cfg.local_pod_cidr = Some("10.244.1.0/24".to_string());
+        let peers = vec![
+            peer("node-a", "10.0.0.1", "10.244.0.0/24", None),
+            peer("node-c", "10.0.0.3", "10.244.2.0/24", None),
+        ];
+        let plan = render_vxlan_plan(&cfg, &peers).unwrap();
+        let dev: Vec<String> = plan.device.iter().map(OverlayCommand::display).collect();
+        let replace = dev
+            .iter()
+            .position(|c| c == "ip addr replace 10.244.1.1/32 dev tachyk-vxlan0")
+            .expect("local gateway address is installed");
+        assert_eq!(
+            dev[replace + 1],
+            "ip addr prune-except 10.244.1.1/32 dev tachyk-vxlan0"
+        );
+        assert_eq!(
+            dev[replace + 2],
+            "ip route del 10.244.1.0/24 dev tachyk-vxlan0"
+        );
+        assert!(plan.device[replace + 2].tolerate.is_some());
+        assert_eq!(
+            dev[replace + 3],
+            "bridge fdb prune-mac 6e:74:0a:f4:01:00 dev tachyk-vxlan0"
+        );
+        // The route to the peer that now owns the previous local CIDR is still installed.
+        let c: Vec<String> = plan.peers["node-c"]
+            .iter()
+            .map(OverlayCommand::display)
+            .collect();
+        assert!(c.contains(
+            &"ip route replace 10.244.2.0/24 via 10.244.2.1 dev tachyk-vxlan0 onlink".to_string()
+        ));
+
+        // A fresh reconciler (agent restart) applies the cleanup as part of the device setup.
+        let mut rec = OverlayReconciler::new(cfg).unwrap();
+        let mut ex = Recorder::default();
+        rec.reconcile(&peers, &mut ex).unwrap();
+        assert!(
+            ex.cmds
+                .iter()
+                .any(|c| c == "ip addr prune-except 10.244.1.1/32 dev tachyk-vxlan0")
+        );
+        assert!(
+            ex.cmds
+                .iter()
+                .any(|c| c == "ip route del 10.244.1.0/24 dev tachyk-vxlan0")
+        );
     }
 
     #[test]

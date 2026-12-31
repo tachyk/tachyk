@@ -9,10 +9,12 @@ your rights under that license for the core.
 This addendum applies only to the separately distributed enterprise
 modules, which are not part of this repository:
 
-- Multi-cluster federation
-- Tamper-evident (hash-chained, signed) audit log
-- Live web dashboard
+- Dedicated-node Cells, security and identity, audit and compliance, GPU scheduling
+- Multi-cluster federation, fleet management, and the live federation dashboard
+- Bare-metal provisioning and offline commercial licensing
 - Commercial support and SLA
+
+The full list of enterprise features is in [LICENSING.md](LICENSING.md).
 
 ## Terms
 

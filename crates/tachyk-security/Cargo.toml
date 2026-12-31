@@ -10,11 +10,18 @@ default = []
 fips = []
 # Additionally compiles the validated AWS-LC FIPS C module (requires cmake, go, and bindgen).
 fips-module = ["fips", "rustls/fips"]
+# Optional HashiCorp Vault Transit KMS v2 provider for Secrets encryption at rest.
+kms-vault = []
+# Optional PKCS#11 / HSM KMS v2 provider for Secrets encryption at rest.
+kms-pkcs11 = []
 
 [dependencies]
+tachyk-wal = { path = "../tachyk-wal" }
+zeroize = "1"
 aws-lc-rs.workspace = true
 base64.workspace = true
 crossbeam-channel.workspace = true
+libc.workspace = true
 parking_lot.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
@@ -23,8 +30,11 @@ serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
 sha2.workspace = true
+regex = "1"
 thiserror.workspace = true
+x509-parser = "0.18"
 tokio.workspace = true
+tokio-rustls.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

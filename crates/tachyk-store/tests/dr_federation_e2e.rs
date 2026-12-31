@@ -106,6 +106,7 @@ async fn s3_encrypted_dr_replication_failover_fencing_and_failback() {
             region: "eu-central-1".into(),
             force_path_style: Some(true),
             timeout: Duration::from_secs(15),
+            ..S3ClientConfig::default()
         },
         S3Credentials::new("AKIA_TEST_DR", "SECRET_TEST_DR", None).expect("creds"),
     )

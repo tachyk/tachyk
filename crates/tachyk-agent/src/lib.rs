@@ -1,13 +1,17 @@
 pub mod cgroup;
+pub mod cloud_metadata;
 pub mod composefs;
 pub mod csi;
 pub mod env;
 pub mod gpu;
 pub mod idmap;
+pub mod image_signature;
 pub mod metrics;
 pub mod node_problem_detector;
 pub mod oci_image;
 pub mod overlay_sync;
+#[cfg(target_os = "linux")]
+pub mod pod_netlink;
 pub mod pod_netns;
 pub mod probes;
 pub mod psi_eviction;
@@ -105,6 +109,8 @@ pub struct AgentConfig {
     pub gpu: gpu::GpuConfig,
     /// Built-in Node Problem Detector configuration.
     pub node_problem_detector: node_problem_detector::NodeProblemDetectorConfig,
+    /// Opt-in cloud provider metadata discovery mode (`none` by default).
+    pub cloud_provider: cloud_metadata::CloudProviderMode,
 }
 
 impl Default for AgentConfig {
@@ -130,6 +136,7 @@ impl Default for AgentConfig {
             registry_mirror: None,
             gpu: gpu::GpuConfig::default(),
             node_problem_detector: node_problem_detector::NodeProblemDetectorConfig::default(),
+            cloud_provider: cloud_metadata::CloudProviderMode::None,
         }
     }
 }
@@ -220,6 +227,7 @@ pub struct NodeAgent {
     external_cni_results:
         Mutex<HashMap<String, (tachyk_net::cni::CniInvocation, tachyk_net::cni::CniResult)>>,
     gpu_manager: Arc<gpu::GpuDeviceManager>,
+    cloud_metadata: Mutex<Option<cloud_metadata::CloudNodeMetadata>>,
 }
 
 impl NodeAgent {
@@ -272,6 +280,7 @@ impl NodeAgent {
             external_cni,
             external_cni_results: Mutex::new(HashMap::new()),
             gpu_manager,
+            cloud_metadata: Mutex::new(None),
         }))
     }
 
@@ -305,6 +314,29 @@ impl NodeAgent {
     /// Pod IPAM bound to this node's assigned \`spec.podCIDR\` (local default until known).
     pub fn pod_ipam(&self) -> Arc<overlay_sync::NodePodIpam> {
         Arc::clone(&self.pod_ipam)
+    }
+
+    /// Returns the control-plane endpoint configured for this node agent.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.cfg.endpoint
+    }
+
+    /// Returns true when the agent should allocate from built-in IPAM and configure
+    /// per-pod Linux network namespaces attached to `tachyk-br0`.
+    fn use_builtin_pod_netns(&self) -> bool {
+        if self.overlay_mode.is_enabled() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.external_cni.is_none()
+                && unsafe { libc::geteuid() } == 0
+                && std::env::var("TACHYK_AGENT_BUILTIN_NETNS").as_deref() != Ok("0")
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Starts overlay peer synchronization when overlay networking is enabled.
@@ -374,6 +406,9 @@ impl NodeAgent {
         for (k, v) in self.gpu_manager.node_labels() {
             labels.entry(k).or_insert(v);
         }
+        if let Some(meta) = self.cloud_metadata.try_lock().ok().and_then(|g| g.clone()) {
+            cloud_metadata::apply_cloud_metadata_to_labels(&meta, &mut labels);
+        }
 
         Node {
             name: self.cfg.node_name.clone(),
@@ -388,8 +423,33 @@ impl NodeAgent {
         }
     }
 
+    /// Discovers cloud provider metadata once when an opt-in cloud provider is configured.
+    async fn ensure_cloud_metadata(&self) {
+        if self.cfg.cloud_provider == cloud_metadata::CloudProviderMode::None {
+            return;
+        }
+        if self.cloud_metadata.lock().await.is_some() {
+            return;
+        }
+        match self.cfg.cloud_provider {
+            cloud_metadata::CloudProviderMode::None => {}
+            cloud_metadata::CloudProviderMode::OpenStack => {
+                let opts = cloud_metadata::OpenStackMetadataOptions::default();
+                match cloud_metadata::discover_openstack_metadata(&opts).await {
+                    Ok(meta) => {
+                        *self.cloud_metadata.lock().await = Some(meta);
+                    }
+                    Err(err) => {
+                        eprintln!("openstack metadata discovery warning: {err}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Registers or refreshes this Node in `tachyk serve`.
     pub async fn register_node(&self) -> Result<(), AgentError> {
+        self.ensure_cloud_metadata().await;
         let mut cli = Client::connect(&self.cfg.endpoint).await?;
         let mut node = self.build_node_object();
         let key = node_key(&node.name);
@@ -634,6 +694,7 @@ impl NodeAgent {
         let mut live_keys = std::collections::HashSet::new();
         let mut desired_keys = std::collections::HashSet::new();
         let mut live_workdirs = std::collections::HashSet::new();
+        let mut node_pods = Vec::new();
         for entry in entries {
             let key = String::from_utf8_lossy(&entry.key).into_owned();
             if let Ok(pod) = Pod::decode(&entry.value)
@@ -644,13 +705,24 @@ impl NodeAgent {
                     &pod.namespace,
                     &pod.name,
                 ));
-                if matches!(
-                    pod.phase,
-                    PodPhase::Scheduled | PodPhase::Starting | PodPhase::Running
-                ) {
-                    desired_keys.insert(key.clone());
-                    self.ensure_pod_running(key, pod).await;
-                }
+                node_pods.push((key, pod));
+            }
+        }
+        // Drop leftover namespaces before IPAM assigns addresses to pods started below.
+        if self.use_builtin_pod_netns() {
+            let live = live_keys.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::pod_netns::sweep_orphaned_pod_netns(&live);
+            })
+            .await;
+        }
+        for (key, pod) in node_pods {
+            if matches!(
+                pod.phase,
+                PodPhase::Scheduled | PodPhase::Starting | PodPhase::Running
+            ) {
+                desired_keys.insert(key.clone());
+                self.ensure_pod_running(key, pod).await;
             }
         }
 
@@ -699,6 +771,15 @@ impl NodeAgent {
             // shared pod_containers records for pods owned by peer nodes.
             let tracked_locally = self.running.lock().await.contains_key(&key);
             if tracked_locally {
+                // A watch event can be delivered after a reconcile has already
+                // observed a newer revision. The original Pending object has no
+                // node_name, so treating that stale event as an unassignment
+                // deletes the workdir and the pod logs of a pod that is still
+                // bound to this node. Re-read the store and stop only when the
+                // pod is gone or is no longer assigned here.
+                if self.pod_still_assigned_here(&key).await {
+                    return;
+                }
                 self.stop_pod(&key).await;
             }
             return;
@@ -806,11 +887,26 @@ impl NodeAgent {
                     }
                 }
             }
-        } else if self.overlay_mode.is_enabled() {
-            // Built-in tachyk-net mode with overlay enabled: allocate from this node's pod CIDR
+        } else if self.use_builtin_pod_netns() {
+            // Built-in tachyk-net mode: allocate from this node's pod CIDR
             // and create an isolated Linux network namespace + veth attached to tachyk-br0.
-            let allocated_ip = if let Some(ref existing) = pod.pod_ip {
-                existing.parse::<std::net::Ipv4Addr>().ok()
+            let stored_ip = pod
+                .pod_ip
+                .as_deref()
+                .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+                .filter(|ip| {
+                    let key_check = key.clone();
+                    let ip = *ip;
+                    !crate::pod_netns::pod_ip_held_by_other_netns(&key_check, ip)
+                });
+            if stored_ip.is_none() && pod.pod_ip.is_some() {
+                eprintln!(
+                    "tachyk-agent [WARN] pod={key} stage=ipam message=stored pod IP is held by another pod namespace; allocating a new address"
+                );
+                pod.pod_ip = None;
+            }
+            let allocated_ip = if let Some(ip) = stored_ip {
+                Some(ip)
             } else {
                 match self.pod_ipam.allocator().allocate(&key) {
                     Ok(ip) => {
@@ -1061,7 +1157,7 @@ impl NodeAgent {
                 })
                 .await;
             }
-        } else if self.overlay_mode.is_enabled() {
+        } else if self.use_builtin_pod_netns() {
             let key_net = key.to_string();
             let _ = tokio::task::spawn_blocking(move || {
                 crate::pod_netns::teardown_builtin_pod_netns(&key_net);
@@ -1109,6 +1205,37 @@ impl NodeAgent {
         }
     }
 
+    /// Returns true when the stored pod is still assigned to this node.
+    async fn pod_still_assigned_here(&self, key: &str) -> bool {
+        // Some(None) means the pod is gone. A transport error is not treated as
+        // unassignment: deleting logs because the store could not be read would
+        // drop completed-pod logs, and reconcile still removes pods that left.
+        let mut current = None;
+        {
+            let mut guard = self.status_client.lock().await;
+            if let Some(cli) = guard.as_mut() {
+                match cli.get(key.as_bytes()).await {
+                    Ok(v) => current = Some(v.map(|e| e.value.to_vec())),
+                    Err(_) => *guard = None,
+                }
+            }
+            if current.is_none()
+                && let Ok(mut cli) = Client::connect(&self.cfg.endpoint).await
+                && let Ok(v) = cli.get(key.as_bytes()).await
+            {
+                *guard = Some(cli);
+                current = Some(v.map(|e| e.value.to_vec()));
+            }
+        }
+        match current {
+            None => true,
+            Some(None) => false,
+            Some(Some(raw)) => Pod::decode(&raw)
+                .ok()
+                .is_some_and(|pod| pod.node_name.as_deref() == Some(self.cfg.node_name.as_str())),
+        }
+    }
+
     /// Returns `false` when the server definitively reports that `key` no longer exists,
     /// preventing in-flight agent tasks from resurrecting deleted pods in the store.
     async fn pod_exists_in_store(&self, key: &str) -> bool {
@@ -1133,10 +1260,23 @@ impl NodeAgent {
     }
 
     async fn report_pod_status(&self, key: &str, pod: &Pod) {
-        if !self.pod_exists_in_store(key).await {
+        // The in-memory snapshot is captured when the container starts. The control
+        // plane may later rewrite projected files, including a signer-issued
+        // PodCertificate that replaces the bootstrap certificate. Writing the stale
+        // snapshot back would restore the bootstrap credential and break mTLS.
+        let Some(current_raw) = self.get_raw_kv(key).await else {
             return;
+        };
+        let mut merged = pod.clone();
+        if let Ok(current) = Pod::decode(&current_raw) {
+            merged = current;
+            merged.phase = pod.phase;
+            merged.runtime_status = pod.runtime_status.clone();
+            if pod.pod_ip.is_some() {
+                merged.pod_ip = pod.pod_ip.clone();
+            }
         }
-        let encoded = pod.encode();
+        let encoded = merged.encode();
         let mut guard = self.status_client.lock().await;
         if let Some(cli) = guard.as_mut() {
             if cli
@@ -1905,7 +2045,8 @@ impl NodeAgent {
         }
         std::fs::create_dir_all(volumes_dir)
             .map_err(|e| format!("create volumes dir {}: {e}", volumes_dir.display()))?;
-        let cache_dir = self.cfg.work_dir.join("images");
+        // Share the node image cache, which orphan sweeps preserve.
+        let cache_dir = self.cfg.work_dir.join("oci-cache");
         for vol in image_vols {
             let img_ref = vol
                 .image_reference
@@ -4448,6 +4589,135 @@ mod image_pull_backoff_tests {
         assert!(cancelled);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn image_volume_uses_shared_cache_and_survives_orphan_sweeps() {
+        use std::io::{Read as _, Write as _};
+
+        let mut builder = tar::Builder::new(Vec::new());
+        let content = b"image volume content";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "data.txt", &content[..])
+            .unwrap();
+        let layer = builder.into_inner().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let pod_dir = crate::runtime::pod_workdir_path(dir.path(), "default", "image-pod");
+        let volumes_dir = pod_dir.join("volumes");
+        let live = std::collections::HashSet::from([pod_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let work_dir = dir.path().to_path_buf();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server_live = live.clone();
+        let server = std::thread::spawn(move || {
+            while !server_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("registry accept failed: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                // Reconcile sweeps can run while a registry request is in flight.
+                cleanup_orphaned_pod_workdirs_sync(
+                    &RuntimeBackendKind::Sandbox,
+                    &work_dir,
+                    &server_live,
+                );
+                let digest = "a".repeat(64);
+                let layer_digest = "b".repeat(64);
+                let is_blob = String::from_utf8_lossy(&request).contains("/blobs/");
+                let body = if is_blob {
+                    layer.clone()
+                } else {
+                    serde_json::to_vec(&serde_json::json!({
+                        "schemaVersion": 2,
+                        "layers": [{
+                            "digest": format!("sha256:{layer_digest}"),
+                            "mediaType": "application/vnd.oci.image.layer.v1.tar"
+                        }]
+                    }))
+                    .unwrap()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nDocker-Content-Digest: sha256:{digest}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+
+        let agent = NodeAgent::new(AgentConfig {
+            work_dir: dir.path().to_path_buf(),
+            ..AgentConfig::default()
+        })
+        .unwrap();
+        let image = format!("{addr}/test/image:1");
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_VOLUMES_JSON".to_string(),
+            serde_json::json!([{
+                "name": "volume",
+                "kind": "image",
+                "image_reference": image,
+                "image_pull_policy": "Always"
+            }])
+            .to_string(),
+        );
+        let result = agent.prepare_image_volumes(&volumes_dir, &env).await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        result.unwrap();
+
+        agent.sweep_orphaned_pod_workdirs(&live).await;
+        let target = std::fs::read_link(volumes_dir.join("volume")).unwrap();
+        let expected_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "layers": [{
+                "digest": format!("sha256:{}", "b".repeat(64)),
+                "mediaType": "application/vnd.oci.image.layer.v1.tar"
+            }]
+        }))
+        .unwrap();
+        let expected_hex = crate::image_signature::manifest_digest(&expected_manifest)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            target,
+            dir.path().join("oci-cache/rootfs").join(expected_hex)
+        );
+        assert_eq!(
+            std::fs::read(volumes_dir.join("volume/data.txt")).unwrap(),
+            content
+        );
+        assert!(!dir.path().join("images").exists());
+    }
+
     #[test]
     fn orphaned_pod_workdir_sweep_removes_stale_dirs_and_preserves_live_and_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -4692,5 +4962,124 @@ mod w7_node_tests {
                 .expect("sidecar handle must stop promptly on sidecar_cancel_tx")
                 .unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod stale_pending_put_tests {
+    use super::*;
+    use tachyk_api::Server;
+    use tachyk_scheduler::{PodRuntimeSpec, RestartPolicy};
+    use tachyk_store::{Store, StoreConfig};
+
+    async fn start_store() -> (tempfile::TempDir, Endpoint, tokio::task::JoinHandle<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let sock = dir.path().join("api.sock");
+        let server = Server::bind(&Endpoint::Unix(sock), store).await.unwrap();
+        let bound = server.local_endpoint().unwrap();
+        let handle = tokio::spawn(async move {
+            server.serve(std::future::pending::<()>()).await.unwrap();
+        });
+        (dir, bound, handle)
+    }
+
+    fn pod(phase: PodPhase, node: Option<&str>) -> Pod {
+        Pod {
+            namespace: "default".to_string(),
+            name: "echo-pod".to_string(),
+            phase,
+            node_name: node.map(str::to_string),
+            runtime_spec: PodRuntimeSpec {
+                command: vec!["/bin/true".to_string()],
+                args: vec![],
+                env: BTreeMap::new(),
+                restart_policy: RestartPolicy::Never,
+            },
+            ..Pod::default()
+        }
+    }
+
+    async fn track(agent: &NodeAgent, key: &str) {
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let _ = cancel_rx.changed().await;
+        });
+        agent
+            .running
+            .lock()
+            .await
+            .insert(key.to_string(), RunningPodEntry { cancel_tx, handle });
+    }
+
+    #[tokio::test]
+    async fn stale_pending_put_does_not_delete_logs_of_pod_still_bound_here() {
+        let (_dir, ep, _server) = start_store().await;
+        let work = tempfile::tempdir().unwrap();
+        let agent = NodeAgent::new(AgentConfig {
+            endpoint: ep.clone(),
+            node_name: "node-a".to_string(),
+            work_dir: work.path().to_path_buf(),
+            grace_period: Duration::from_millis(50),
+            ..AgentConfig::default()
+        })
+        .unwrap();
+
+        let current = pod(PodPhase::Succeeded, Some("node-a"));
+        let key = current.key();
+        let mut cli = Client::connect(&ep).await.unwrap();
+        cli.put(key.as_bytes(), &current.encode(), false)
+            .await
+            .unwrap();
+
+        let log =
+            crate::runtime::pod_workdir_path(work.path(), "default", "echo-pod").join("stdout.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, b"hello-tachyk:echo-pod:node-a\n").unwrap();
+        track(&agent, &key).await;
+
+        // The watch stream can still deliver the original Pending object after
+        // reconcile has already started the scheduled pod.
+        let stale = pod(PodPhase::Pending, None);
+        agent.handle_pod_put(key.clone(), stale).await;
+
+        assert!(
+            log.exists(),
+            "stale Pending event must not delete logs of a pod still bound to this node"
+        );
+        assert!(agent.running.lock().await.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn unassigned_put_still_stops_pod_moved_to_another_node() {
+        let (_dir, ep, _server) = start_store().await;
+        let work = tempfile::tempdir().unwrap();
+        let agent = NodeAgent::new(AgentConfig {
+            endpoint: ep.clone(),
+            node_name: "node-a".to_string(),
+            work_dir: work.path().to_path_buf(),
+            grace_period: Duration::from_millis(50),
+            ..AgentConfig::default()
+        })
+        .unwrap();
+
+        let current = pod(PodPhase::Running, Some("node-b"));
+        let key = current.key();
+        let mut cli = Client::connect(&ep).await.unwrap();
+        cli.put(key.as_bytes(), &current.encode(), false)
+            .await
+            .unwrap();
+        let dir = crate::runtime::pod_workdir_path(work.path(), "default", "echo-pod");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stdout.log"), b"old\n").unwrap();
+        track(&agent, &key).await;
+
+        agent.handle_pod_put(key.clone(), current).await;
+
+        assert!(
+            !dir.exists(),
+            "pod assigned to another node must be cleaned up"
+        );
+        assert!(!agent.running.lock().await.contains_key(&key));
     }
 }

@@ -455,6 +455,26 @@ pub(crate) fn purge_namespace_resources(
         }
     }
 
+    // A controller that started before deletion may have created Pods after the
+    // first pass. Its controllers are now gone, so remove those late Pods.
+    for entry in store.list_prefix(pod_prefix.as_bytes()) {
+        let Ok(mut pod) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let key_str = String::from_utf8_lossy(&entry.key).into_owned();
+        if has_finalizers(&pod) {
+            if !has_deletion_timestamp(&pod) {
+                set_deletion_timestamp(&mut pod, ts);
+                let encoded = serde_json::to_vec(&pod).unwrap_or_default();
+                let _ = store.put(entry.key, encoded);
+            }
+            remaining += 1;
+        } else {
+            let _ = store.delete(&entry.key);
+            cleanup_side_registries(store, &key_str, crds, admission);
+        }
+    }
+
     // Purge any remaining native bridged pod/container records for this namespace so
     // tachyk-agent tears down every container even if a K8s Pod record was already gone.
     let native_pod_prefix = format!("pods/{ns_name}/");

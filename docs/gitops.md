@@ -1,5 +1,7 @@
 # GitOps Compatibility (Argo CD, Flux, and Helm)
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk`'s Kubernetes HTTP API server (`tachyk serve --k8s-http`) implements the API machinery primitives required by Argo CD, Flux, and Helm v3 controllers out of the box.
 
 ## Verified Kubernetes API Primitives
@@ -19,7 +21,7 @@
 Start `tachyk` with the Kubernetes HTTP API enabled:
 
 ```sh
-tachyk serve --data-dir /var/lib/tachyk --scheduler --k8s-http 0.0.0.0:6443
+tachyk serve --data-dir /var/lib/tachyk --scheduler --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt
 ```
 
 Install Argo CD using standard manifests with Server-Side Apply:
@@ -109,3 +111,11 @@ Integration tests in `crates/tachyk-compat/tests/gitops_compat.rs` exercise both
 
 - **Argo CD**: CRD installation (`applications.argoproj.io`, `appprojects.argoproj.io`), `/apis` discovery, SSA YAML create-if-not-exists, Watch stream with `resourceVersion` + `allowWatchBookmarks=true`, `/status` subresource updates + `dryRun=All`, SSA 409 conflict & `force=true` drift self-heal preserving `.status`, and finalizer-protected deletion.
 - **Flux & Helm**: SSA CRD installation (`kustomizations.kustomize.toolkit.fluxcd.io`, `helmreleases.helm.toolkit.fluxcd.io`), `dryRun=All` server-side diff, `labelSelector` + `fieldSelector` queries, Helm v3 `sh.helm.release.v1.*` Secret storage, `/status` preservation on spec re-apply, and finalizer deletion.
+
+## Versioned Platform Packages
+
+To manage Argo CD or Flux for one cluster or a fleet from a single declarative file, use [`tachyk platform`](platform-packages.md). It renders deterministic, version-pinned GitOps repositories with per-cluster and per-Cell package versions, drift checks, and CI templates for validation and upgrade pull requests. The core CLI, schema, base package, and CI templates are licensed under Apache-2.0. See [Platform package editions](platform-packages.md#editions) for the features added by the Enterprise Edition.
+
+Live reconciliation of the rendered platform packages depends on the Kubernetes API compatibility fixes in this repository: `/openapi/v2` serves the protobuf document that client-go requests, `ObjectMeta` declares `finalizers`, and built-in schemas preserve unknown fields. Without those, Argo CD reports applications as `Unknown` during server-side diff. See [Platform packages](platform-packages.md).
+
+The [live platform package recordings](platform-packages.md#live-argo-cd-and-flux-recordings) show Argo CD and Flux deploying package 1.0.0, upgrading to 1.1.0, and correcting drift.

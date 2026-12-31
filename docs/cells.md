@@ -78,6 +78,25 @@ Each Cell binds a lightweight front-door TCP listener on `127.0.0.1:<port>`. Whi
 2. The Cell flushes its WAL, stops the inner HTTP server and workload syncer, and drops its `Arc<Store>` completely.
 3. The front-door TCP listener stays open. On the next incoming TCP connection, the proxy transparently reopens the store, boots the inner server, and relays the stream bidirectionally without dropping the client connection.
 
+### Per-Cell Two-Phase CA Rotation
+
+Each Cell uses a dedicated ECDSA P-256 Root CA under `<data-dir>/cells/<name>/pki/` and hot-reloads both leaf certificates and its CA trust bundle without restarting the Cell:
+
+```bash
+tachyk cert rotate-ca start    --cell alpha   # dual-CA bundle (old + new), reissued leafs, refreshed kubeconfig
+tachyk cert rotate-ca status   --cell alpha   # inspect phase, bundle fingerprints, and leaf issuers
+tachyk cert rotate-ca complete --cell alpha   # drop old CA once all clients have refreshed kubeconfig
+tachyk kubeconfig              --cell alpha   # print or write the refreshed Cell kubeconfig
+```
+
+## Security Defaults
+
+In builds from the current source, every Cell API server requires authentication and enforces RBAC. Each Cell has its own randomly generated admin token, stored in `pki/admin.token` with mode `0600`. A token for one Cell is not accepted by another Cell. Cells started with TLS require mutual TLS; use the kubeconfig exported by the Cell to connect.
+
+Before mirroring a Pod from a Cell into the host namespace, tachyk rejects Pods that violate the restricted Pod Security Standards. This includes host namespaces, host paths and other non-restricted volumes, privileged containers, privilege escalation, running as root, disallowed capabilities, host ports, and unsafe sysctls or SELinux options. If an existing mirrored Pod becomes invalid, tachyk removes its host copy.
+
+tachyk removes fields that target host nodes or use host identities, such as `nodeName`, `serviceAccountName`, and `hostAliases`. Mirrored containers cannot escalate privileges, all capabilities are dropped, and service account tokens are not mounted automatically. Managed host namespaces enforce `pod-security.kubernetes.io/enforce=restricted`.
+
 ## Enterprise Dedicated-Node Cells
 
 For regulated multi-tenant environments requiring hardware-level isolation, `tachyk Enterprise` extends Community Cells with **Dedicated-Node Cells** (`tachyk-cell-enterprise`):

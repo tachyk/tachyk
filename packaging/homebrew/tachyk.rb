@@ -1,28 +1,28 @@
 class Tachyk < Formula
   desc "RAM-first, Kubernetes-compatible container orchestrator"
   homepage "https://tachyk.dev"
-  version "0.3.0"
+  version "0.5.1"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/tachyk/tachyk/releases/download/v0.3.0/tachyk-v0.3.0-darwin-aarch64.tar.gz"
-      sha256 "bf04644ec4891b6401bbc5fe7eae382babd26a0d7e0791ec4e78a728355007ea"
+      url "https://github.com/tachyk/tachyk/releases/download/v0.5.1/tachyk-v0.5.1-darwin-aarch64.tar.gz"
+      sha256 "345902a2a998c78296a859870090db56a07e9596b83ef6b8ecf5cad3ea4db8c4"
     end
     on_intel do
-      url "https://github.com/tachyk/tachyk/releases/download/v0.3.0/tachyk-v0.3.0-darwin-x86_64.tar.gz"
-      sha256 "21bb131cfe23b50994988ec7c3e53651e42da9d2200566df0793a3d239ebb00e"
+      url "https://github.com/tachyk/tachyk/releases/download/v0.5.1/tachyk-v0.5.1-darwin-x86_64.tar.gz"
+      sha256 "d1e872a7d9da2b7836d5cd782eefebb4871e7e6447693bd0aabb9ac2eab9eca0"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/tachyk/tachyk/releases/download/v0.3.0/tachyk-v0.3.0-linux-aarch64.tar.gz"
-      sha256 "1aba9f0fa75c34bd0545640a8514b5000f4ccb571be733c25736a729cbcd8230"
+      url "https://github.com/tachyk/tachyk/releases/download/v0.5.1/tachyk-v0.5.1-linux-aarch64.tar.gz"
+      sha256 "75fbd9ac17409f97055d0119c5a7719cf20cac0a1e9bd81b32711572173903f8"
     end
     on_intel do
-      url "https://github.com/tachyk/tachyk/releases/download/v0.3.0/tachyk-v0.3.0-linux-x86_64.tar.gz"
-      sha256 "072c76b6669dd05603f89fe700ee3d70016e83372abf14fcdffddf1930cc5035"
+      url "https://github.com/tachyk/tachyk/releases/download/v0.5.1/tachyk-v0.5.1-linux-x86_64.tar.gz"
+      sha256 "91fd7542f4ad2c93bfb6ff8482fd21436f6a8f7d6d0a4d44476372f9f9a4f142"
     end
   end
 

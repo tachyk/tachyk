@@ -2,7 +2,7 @@
 
 ## 1. Overview & Target Metrics
 
-- **Binary protocol (`tachyk-api`):** Low-latency client/server wire protocol over Unix domain sockets (UDS) and TCP (`TCP_NODELAY`, `TCP_QUICKACK`), with optional mTLS TLS 1.3 (`rustls` + `aws-lc-rs`). Used by `tachyk` CLI, node agents, networking daemon, and internal benchmarks with no JSON or Protobuf overhead on the critical path.
+- **Binary protocol (`tachyk-api`):** Low-latency client/server wire protocol over Unix domain sockets (UDS) and TCP (`TCP_NODELAY`, `TCP_QUICKACK`), with optional mTLS TLS 1.3 (`rustls` + `aws-lc-rs`). Used by `tachyk` CLI, node agents, networking daemon, and internal benchmarks with no JSON or Protobuf overhead on the critical path. TLS connections use userspace `rustls` by default; optional `--ktls off|auto|on` is described in [Linux Kernel TLS (kTLS) Offload](ktls-offload.md).
 - **Kubernetes 1.38 HTTP shim (`tachyk-compat`):** Native HTTP/1.1 and HTTP/2 (`h2c` cleartext and TLS ALPN `h2` via `aws-lc-rs`) API server enabled via `--k8s-http <addr>`, allowing `kubectl`, Helm, and standard Kubernetes clients to talk directly to `tachyk`.
 - **Target latency (binary protocol, p50 / p99):**
   - UDS in-memory read (`Get`, 1T): p50 < 25 µs, p99 < 80 µs
@@ -31,7 +31,7 @@
 
 ## 3. Kubernetes 1.38 HTTP/1.1 + HTTP/2 Shim (`tachyk-compat`)
 
-- **Transport:** Serves HTTP/1.1 (keep-alive) and HTTP/2 (`h2c` prior-knowledge cleartext and TLS ALPN `h2` with `aws-lc-rs`) on `--k8s-http <addr>`.
+- **Transport:** Serves HTTP/1.1 (keep-alive) and HTTP/2 (`h2c` prior-knowledge cleartext and TLS ALPN `h2` with `aws-lc-rs`) on `--k8s-http <addr>`. In builds from the current source, TLS and authentication are required by default; see [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
 - **Resource coverage & discovery:**
   - `v1`: `pods`, `services`, `configmaps`, `secrets`, `namespaces`, `nodes`, `endpoints`, `events`, `serviceaccounts`, `persistentvolumes`, `persistentvolumeclaims`.
   - `apps/v1`: `deployments`, `replicasets`, `statefulsets`, `daemonsets`.
@@ -42,7 +42,7 @@
   - `admissionregistration.k8s.io/v1`: `validatingwebhookconfigurations`, `mutatingwebhookconfigurations`, `validatingadmissionpolicies`.
   - `apiextensions.k8s.io/v1`: dynamic `CustomResourceDefinition` registry with live `/apis` and `/apis/{group}` discovery, namespaced and cluster-scoped custom resource CRUD/List/Patch/Watch, and `/status` subresources.
   - Isolated `/status` subresource handling (spec updates preserve status, `PUT /status` and `PATCH /status` preserve spec and enforce optimistic concurrency `409 Conflict` on stale `resourceVersion`).
-  - Full Swagger 2.0 `GET /openapi/v2` document including built-in schemas and dynamically registered CRDs, plus `GET /version`, `/healthz`, `/livez`, `/readyz`, and `fieldSelector` / `labelSelector` filtering on `LIST`.
+  - Full Swagger 2.0 `GET /openapi/v2` document including built-in schemas and dynamically registered CRDs, served as gnostic protobuf when the client accepts `application/com.github.proto-openapi.spec.v2@v1.0+protobuf` (the media type client-go sends) or its dotted form, and as JSON otherwise, plus `GET /version`, `/healthz`, `/livez`, `/readyz`, and `fieldSelector` / `labelSelector` filtering on `LIST`.
 - **All four Kubernetes `PATCH` modes:**
   - JSON Patch (`application/json-patch+json`, RFC 6902 including `test` with `422` mismatch)
   - JSON Merge Patch (`application/merge-patch+json`, RFC 7386)

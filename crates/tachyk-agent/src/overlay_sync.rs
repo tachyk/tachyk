@@ -90,6 +90,10 @@ pub struct OverlaySettings {
     pub wg_relay: bool,
     /// Optional control-plane UDP relay endpoint for NAT fallback.
     pub wg_relay_addr: Option<SocketAddr>,
+    /// Explicit pod interface MTU (`--pod-mtu`, env `TACHYK_POD_MTU`).
+    pub pod_mtu: Option<u16>,
+    /// Explicit overlay device MTU (`--overlay-mtu`, env `TACHYK_OVERLAY_MTU`).
+    pub overlay_mtu: Option<u16>,
 }
 
 impl OverlaySettings {
@@ -125,6 +129,14 @@ impl OverlaySettings {
         };
         let wg_auto_mesh = parse_bool("TACHYK_WG_AUTO_MESH")?;
         let wg_relay = parse_bool("TACHYK_WG_RELAY")?;
+        let pod_mtu = match var("TACHYK_POD_MTU") {
+            Some(v) => Some(tachyk_net::mtu::parse_mtu("TACHYK_POD_MTU", &v)?),
+            None => None,
+        };
+        let overlay_mtu = match var("TACHYK_OVERLAY_MTU") {
+            Some(v) => Some(tachyk_net::mtu::parse_mtu("TACHYK_OVERLAY_MTU", &v)?),
+            None => None,
+        };
         let wg_relay_addr = match var("TACHYK_WG_RELAY_ADDR") {
             Some(a) => Some(
                 a.parse::<SocketAddr>()
@@ -141,6 +153,8 @@ impl OverlaySettings {
             wg_auto_mesh,
             wg_relay,
             wg_relay_addr,
+            pod_mtu,
+            overlay_mtu,
         })
     }
 }
@@ -148,28 +162,143 @@ impl OverlaySettings {
 /// Reads the MTU of `iface` from sysfs, falling back to the default route
 /// interface and finally [`DEFAULT_HOST_MTU`].
 pub fn detect_host_mtu(iface: Option<&str>) -> u16 {
-    let read_mtu = |name: &str| -> Option<u16> {
-        std::fs::read_to_string(format!("/sys/class/net/{name}/mtu"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+    detect_uplink(iface, None).mtu
+}
+
+/// Detects the uplink that carries overlay traffic toward `target` (the
+/// node's underlay address or a peer): the configured interface, otherwise
+/// the egress interface of the route toward `target`, otherwise the default
+/// route interface.
+pub fn detect_uplink(iface: Option<&str>, target: Option<IpAddr>) -> tachyk_net::mtu::UplinkMtu {
+    tachyk_net::mtu::detect_uplink_mtu(iface, target)
+}
+
+/// Decides the overlay and pod MTUs for the given settings and underlay address.
+pub fn decide_node_mtu(
+    settings: &OverlaySettings,
+    local_ip: Option<IpAddr>,
+) -> tachyk_net::mtu::MtuDecision {
+    decision_for_route(settings, local_ip, local_ip)
+}
+
+fn decision_for_route(
+    settings: &OverlaySettings,
+    local_ip: Option<IpAddr>,
+    route_target: Option<IpAddr>,
+) -> tachyk_net::mtu::MtuDecision {
+    use tachyk_net::mtu::{MtuInputs, MtuOverlayMode, decide_mtu};
+    let mode = if settings.mode == OverlayMode::None && settings.wg_auto_mesh {
+        OverlayMode::Wireguard
+    } else {
+        settings.mode
     };
-    if let Some(m) = iface.and_then(read_mtu) {
-        return m;
+    let uplink = detect_uplink(settings.interface.as_deref(), route_target);
+    decide_mtu(&MtuInputs {
+        mode: match mode {
+            OverlayMode::None => MtuOverlayMode::None,
+            OverlayMode::Vxlan => MtuOverlayMode::Vxlan,
+            OverlayMode::Wireguard => MtuOverlayMode::Wireguard,
+        },
+        underlay_ipv6: local_ip.is_some_and(|ip| ip.is_ipv6()),
+        uplink_mtu: uplink.mtu,
+        pod_mtu: settings.pod_mtu,
+        overlay_mtu: settings.overlay_mtu,
+    })
+}
+
+/// Computes and applies the node MTU decision: records the pod MTU for pod
+/// network namespaces, updates existing pod interfaces, and logs the decision.
+pub fn apply_node_mtu(
+    settings: &OverlaySettings,
+    local_ip: Option<IpAddr>,
+) -> tachyk_net::mtu::MtuDecision {
+    apply_routed_node_mtu(settings, local_ip, local_ip)
+}
+
+fn apply_routed_node_mtu(
+    settings: &OverlaySettings,
+    local_ip: Option<IpAddr>,
+    route_target: Option<IpAddr>,
+) -> tachyk_net::mtu::MtuDecision {
+    let uplink = detect_uplink(settings.interface.as_deref(), route_target);
+    let decision = decision_for_route(settings, local_ip, route_target);
+    crate::pod_netns::set_pod_mtu(decision.pod_mtu);
+    crate::pod_netns::apply_pod_mtu_to_existing(decision.pod_mtu);
+    eprintln!(
+        "mtu: uplink={} ({}, source {}) {}",
+        uplink.interface.as_deref().unwrap_or("unknown"),
+        uplink.mtu,
+        uplink.source,
+        decision.describe()
+    );
+    if decision.exceeds_uplink() {
+        eprintln!(
+            "mtu: [WARN] pod MTU {} + encapsulation overhead {} exceeds uplink MTU {}; large pod packets to other nodes may be dropped. Lower --pod-mtu/--overlay-mtu or remove the override.",
+            decision.pod_mtu.max(decision.overlay_mtu),
+            decision.overhead,
+            decision.uplink_mtu
+        );
     }
-    if let Ok(routes) = std::fs::read_to_string("/proc/net/route") {
-        for line in routes.lines().skip(1) {
-            let mut cols = line.split_whitespace();
-            if let (Some(dev), Some(dest)) = (cols.next(), cols.next())
-                && dest == "00000000"
-                && let Some(m) = read_mtu(dev)
-            {
-                return m;
-            }
-        }
+    decision
+}
+
+/// MTU state of the running agent, used when overlay peers are discovered.
+static MTU_STATE: Mutex<Option<MtuState>> = Mutex::new(None);
+
+struct MtuState {
+    settings: OverlaySettings,
+    decision: tachyk_net::mtu::MtuDecision,
+}
+
+fn adapt_mtu_to_peers(cfg: &mut OverlayConfig, peers: &[IpAddr]) {
+    use tachyk_net::mtu::{MtuInputs, MtuOverlayMode, decide_mtu, detect_peer_uplink};
+    let mut state = MTU_STATE.lock();
+    let Some(state) = state.as_mut() else {
+        return;
+    };
+    let mode = MtuOverlayMode::from(cfg.backend);
+    let mut targets = peers.to_vec();
+    if state.settings.wg_relay
+        && !targets.is_empty()
+        && let Some(relay) = state.settings.wg_relay_addr
+    {
+        targets.push(relay.ip());
     }
-    DEFAULT_HOST_MTU
+    let Some((uplink, ipv6)) =
+        detect_peer_uplink(state.settings.interface.as_deref(), mode, &targets)
+    else {
+        return;
+    };
+    let decision = decide_mtu(&MtuInputs {
+        mode,
+        underlay_ipv6: ipv6,
+        uplink_mtu: uplink.mtu,
+        pod_mtu: state.settings.pod_mtu,
+        overlay_mtu: state.settings.overlay_mtu,
+    });
+    if decision == state.decision || decision.max_fit_mtu < tachyk_net::mtu::MIN_MTU {
+        return;
+    }
+    cfg.host_mtu = decision.uplink_mtu;
+    cfg.underlay_ipv6 = decision.underlay_ipv6;
+    crate::pod_netns::set_pod_mtu(decision.pod_mtu);
+    crate::pod_netns::apply_pod_mtu_to_existing(decision.pod_mtu);
+    eprintln!(
+        "mtu: updated from peer routes: uplink={} ({}, source {}) {}",
+        uplink.interface.as_deref().unwrap_or("unknown"),
+        uplink.mtu,
+        uplink.source,
+        decision.describe()
+    );
+    if decision.exceeds_uplink() {
+        eprintln!(
+            "mtu: [WARN] pod MTU {} + encapsulation overhead {} exceeds uplink MTU {}; large pod packets to other nodes may be dropped.",
+            decision.pod_mtu.max(decision.overlay_mtu),
+            decision.overhead,
+            decision.uplink_mtu
+        );
+    }
+    state.decision = decision;
 }
 
 /// Builds the overlay reconciler configuration for the local node.
@@ -205,6 +334,8 @@ pub fn build_overlay_config(
     if cfg.backend == OverlayBackend::Vxlan && settings.port.is_none() {
         cfg.vxlan_port = VXLAN_PORT_IANA;
     }
+    cfg.mtu_override = settings.overlay_mtu;
+    cfg.underlay_ipv6 = local_ip.is_ipv6();
     OverlayReconciler::new(cfg.clone()).map_err(|e| e.to_string())?;
     Ok(cfg)
 }
@@ -305,6 +436,9 @@ impl NodePodIpam {
                 .or_else(|_| IpamAllocator::from_cidr(DEFAULT_LOCAL_POD_CIDR))
                 .expect("default local pod CIDR is valid"),
         );
+        for ip in crate::pod_netns::existing_pod_netns_ipv4s() {
+            a.reserve(ip);
+        }
         st.allocator = Some(Arc::clone(&a));
         a
     }
@@ -344,16 +478,31 @@ pub fn start_overlay(
     mut settings: OverlaySettings,
     ipam: Arc<NodePodIpam>,
 ) -> Result<Option<OverlayHandle>, String> {
-    if !settings.mode.is_enabled() && !settings.wg_auto_mesh {
-        return Ok(None);
-    }
     let local_ip = match settings.node_ip {
         Some(ip) => ip,
         None => crate::detect_node_ip()
             .parse()
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     };
-    let host_mtu = detect_host_mtu(settings.interface.as_deref());
+    // The control plane is the first known peer of a worker. Use the route to
+    // it until the routes to the other nodes are known.
+    let mut route_target = Some(local_ip);
+    if settings.interface.is_none()
+        && settings.node_ip.is_none()
+        && let Endpoint::Tcp(addr) = &endpoint
+        && !addr.ip().is_loopback()
+        && !addr.ip().is_unspecified()
+    {
+        let uplink = tachyk_net::mtu::detect_uplink_mtu(None, Some(addr.ip()));
+        if uplink.source == "route" {
+            route_target = Some(addr.ip());
+        }
+    }
+    let decision = apply_routed_node_mtu(&settings, Some(local_ip), route_target);
+    if !settings.mode.is_enabled() && !settings.wg_auto_mesh {
+        return Ok(None);
+    }
+    let host_mtu = decision.uplink_mtu;
 
     if settings.wg_auto_mesh {
         if settings.mode == OverlayMode::Vxlan {
@@ -369,21 +518,29 @@ pub fn start_overlay(
             .unwrap_or_else(|| PathBuf::from("/var/lib/tachyk/wg-mesh.key"));
         let keypair = ensure_local_keypair(&key_path).map_err(|e| e.to_string())?;
         settings.wg_private_key_file = Some(key_path);
-        let cfg = build_overlay_config(&settings, &node_name, local_ip, host_mtu)?;
+        let mut cfg = build_overlay_config(&settings, &node_name, local_ip, host_mtu)?;
+        tachyk_net::mtu::register_peer_mtu_hook(adapt_mtu_to_peers);
+        cfg.track_peer_mtu = true;
+        let wg_relay = settings.wg_relay;
+        let wg_relay_addr = settings.wg_relay_addr;
+        *MTU_STATE.lock() = Some(MtuState { settings, decision });
         return Ok(Some(spawn_wg_mesh_task(
             endpoint,
             node_name,
             cfg,
             keypair,
-            settings.wg_relay,
-            settings.wg_relay_addr,
+            wg_relay,
+            wg_relay_addr,
             NetlinkExecutor::new(),
             ipam,
         )));
     }
 
-    let cfg = build_overlay_config(&settings, &node_name, local_ip, host_mtu)?;
+    let mut cfg = build_overlay_config(&settings, &node_name, local_ip, host_mtu)?;
+    tachyk_net::mtu::register_peer_mtu_hook(adapt_mtu_to_peers);
+    cfg.track_peer_mtu = true;
     let reconciler = OverlayReconciler::new(cfg).map_err(|e| e.to_string())?;
+    *MTU_STATE.lock() = Some(MtuState { settings, decision });
     Ok(Some(spawn_overlay_task(
         endpoint,
         node_name,
@@ -762,6 +919,21 @@ fn reconcile_wg_mesh_once<E: OverlayExecutor>(
     last_plan: &mut Option<OverlayPlan>,
 ) {
     let peers = peers_from_wg_mesh_store(view, Some(&cfg.local_node));
+    let mut adapted;
+    let cfg = if cfg.track_peer_mtu
+        && let Some(hook) = tachyk_net::mtu::peer_mtu_hook()
+    {
+        adapted = cfg.clone();
+        let ips: Vec<IpAddr> = peers.iter().map(|p| p.endpoint.ip()).collect();
+        hook(&mut adapted, &ips);
+        if let Some(state) = MTU_STATE.lock().as_ref() {
+            adapted.host_mtu = state.decision.uplink_mtu;
+            adapted.underlay_ipv6 = state.decision.underlay_ipv6;
+        }
+        &adapted
+    } else {
+        cfg
+    };
     match render_wg_mesh_plan(cfg, &peers, local_nat_behind, relay_endpoint) {
         Ok(desired) => {
             let diff = diff_plans(last_plan.as_ref(), &desired);

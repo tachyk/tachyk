@@ -140,7 +140,11 @@ fn cell_kubeconfig_cli_output_is_valid_yaml_for_mtls_and_plain_cells() {
         cfg["clusters"][0]["cluster"]["insecure-skip-tls-verify"],
         true
     );
-    assert_eq!(cfg["users"][0]["user"]["token"], "tachyk-cell-local");
+    let tok = cfg["users"][0]["user"]["token"]
+        .as_str()
+        .expect("plain cell kubeconfig must carry a per-cell bearer token");
+    assert_eq!(tok.len(), 64, "per-cell token must be 256-bit hex");
+    assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
 
     // A cloned Cell gets its own valid kubeconfig as well.
     assert_ok(

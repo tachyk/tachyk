@@ -94,6 +94,7 @@ fn doctor_json_reports_host_checks() {
         "host.cgroups_v2",
         "host.landlock",
         "host.seccomp",
+        "host.secret_memory",
         "host.ebpf",
         "host.overlay",
         "host.erofs",

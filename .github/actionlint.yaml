@@ -1,0 +1,7 @@
+self-hosted-runner:
+  labels:
+    - hetzner
+    - tachyk
+    - tachyk-ephemeral
+    - tachyk-ephemeral-light
+    - tachyk-metrics-writer

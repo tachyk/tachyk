@@ -28,6 +28,8 @@ pub enum ImageError {
     NoMatchingPlatform(String, String),
     #[error("unsafe tar entry path rejected: {0}")]
     UnsafePath(String),
+    #[error("image signature policy rejected {0}: {1}")]
+    SignaturePolicy(String, String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -388,12 +390,10 @@ async fn pull_image_from_endpoint(
     };
     let manifest_url = build_manifest_url(&parsed.reference);
     let resp = get_with_auth(&client, &manifest_url, Some(accept_manifest), &mut token).await?;
-    let mut manifest_digest = resp
-        .headers()
-        .get("docker-content-digest")
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string);
-    let mut doc: ManifestOrIndex = resp.json().await?;
+    let manifest_bytes = resp.bytes().await?;
+    let signed_digest = crate::image_signature::manifest_digest(&manifest_bytes);
+    let mut manifest_digest = Some(signed_digest.clone());
+    let mut doc: ManifestOrIndex = serde_json::from_slice(&manifest_bytes)?;
 
     // Resolve multi-arch index to linux/<host_arch>
     if let Some(list) = doc.manifests {
@@ -411,8 +411,19 @@ async fn pull_image_from_endpoint(
             })?;
         let sub_url = build_manifest_url(&chosen.digest);
         let sub_resp = get_with_auth(&client, &sub_url, Some(accept_manifest), &mut token).await?;
+        let sub_bytes = sub_resp.bytes().await?;
+        if signature_required(&parsed)? {
+            verify_image_content(&parsed, "platform manifest", &sub_bytes, &chosen.digest)?;
+        }
         manifest_digest = Some(chosen.digest);
-        doc = sub_resp.json().await?;
+        doc = serde_json::from_slice(&sub_bytes)?;
+    }
+    let verified_image = signature_required(&parsed)?;
+    if verified_image && parsed.reference.contains(':') && parsed.reference != signed_digest {
+        return Err(ImageError::SignaturePolicy(
+            image_name(&parsed),
+            "image manifest does not match the requested digest".to_string(),
+        ));
     }
 
     let rootfs_key = manifest_digest
@@ -420,6 +431,14 @@ async fn pull_image_from_endpoint(
         .and_then(|d| d.strip_prefix("sha256:"))
         .map(ToString::to_string)
         .unwrap_or_else(|| parsed.cache_key());
+    enforce_image_signature(
+        &client,
+        &parsed,
+        mirror_url,
+        Some(signed_digest.as_str()),
+        &mut token,
+    )
+    .await?;
     let rootfs_dir = rootfs_base.join(&rootfs_key);
     let marker = rootfs_dir.join(UNPACKED_MARKER_FILE);
     if marker.exists() {
@@ -430,8 +449,17 @@ async fn pull_image_from_endpoint(
     let mut image_cfg = None;
     if let Some(cfg_desc) = doc.config {
         let cfg_url = build_blob_url(&cfg_desc.digest);
-        if let Ok(cfg_resp) = get_with_auth(&client, &cfg_url, None, &mut token).await
-            && let Ok(raw_doc) = cfg_resp.json::<RawOciImageConfigDoc>().await
+        let cfg_doc = if verified_image {
+            let cfg_resp = get_with_auth(&client, &cfg_url, None, &mut token).await?;
+            let cfg_bytes = cfg_resp.bytes().await?;
+            verify_image_content(&parsed, "image config", &cfg_bytes, &cfg_desc.digest)?;
+            Some(serde_json::from_slice::<RawOciImageConfigDoc>(&cfg_bytes)?)
+        } else if let Ok(cfg_resp) = get_with_auth(&client, &cfg_url, None, &mut token).await {
+            cfg_resp.json::<RawOciImageConfigDoc>().await.ok()
+        } else {
+            None
+        };
+        if let Some(raw_doc) = cfg_doc
             && let Some(sec) = raw_doc.config
         {
             image_cfg = Some(OciImageConfig {
@@ -454,11 +482,18 @@ async fn pull_image_from_endpoint(
             .digest
             .strip_prefix("sha256:")
             .unwrap_or(&layer.digest);
+        if verified_image {
+            crate::image_signature::validate_sha256_digest(&layer.digest)
+                .map_err(|e| ImageError::SignaturePolicy(image_name(&parsed), e))?;
+        }
         let blob_path = blobs_dir.join(hex);
         if !blob_path.exists() {
             let blob_url = build_blob_url(&layer.digest);
             let blob_resp = get_with_auth(&client, &blob_url, None, &mut token).await?;
             let bytes = blob_resp.bytes().await?;
+            if verified_image {
+                verify_image_content(&parsed, "image layer", &bytes, &layer.digest)?;
+            }
             let blob_seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_blob = blobs_dir.join(format!("{hex}.part-{}-{blob_seq}", std::process::id()));
             let mut f = File::create(&tmp_blob)?;
@@ -473,6 +508,23 @@ async fn pull_image_from_endpoint(
                 }
             } else {
                 let _ = fs::remove_file(&tmp_blob);
+            }
+        }
+
+        if verified_image {
+            let meta = fs::symlink_metadata(&blob_path)?;
+            if !meta.file_type().is_file() {
+                return Err(ImageError::SignaturePolicy(
+                    image_name(&parsed),
+                    "cached image layer is not a regular file".to_string(),
+                ));
+            }
+            let actual = file_manifest_digest(&blob_path)?;
+            if actual != layer.digest {
+                return Err(ImageError::SignaturePolicy(
+                    image_name(&parsed),
+                    "cached image layer digest mismatch".to_string(),
+                ));
             }
         }
 
@@ -499,6 +551,211 @@ async fn pull_image_from_endpoint(
 
     finalize_staged_rootfs(&mut staging_guard, &rootfs_dir)?;
     Ok(rootfs_dir)
+}
+
+fn image_name(parsed: &ImageRef) -> String {
+    format!("{}/{}", parsed.registry, parsed.repository)
+}
+
+fn signature_required(parsed: &ImageRef) -> Result<bool, ImageError> {
+    let policy = crate::image_signature::ImageSignaturePolicy::load()
+        .map_err(|e| ImageError::SignaturePolicy(image_name(parsed), e))?;
+    Ok(policy
+        .requirement(&parsed.registry, &parsed.repository)
+        .is_some_and(|rule| rule.require_signature))
+}
+
+fn verify_image_content(
+    parsed: &ImageRef,
+    kind: &str,
+    content: &[u8],
+    expected: &str,
+) -> Result<(), ImageError> {
+    if crate::image_signature::manifest_digest(content) != expected {
+        return Err(ImageError::SignaturePolicy(
+            image_name(parsed),
+            format!("{kind} digest mismatch"),
+        ));
+    }
+    Ok(())
+}
+
+fn file_manifest_digest(path: &Path) -> Result<String, ImageError> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let mut out = String::from("sha256:");
+    for b in hasher.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+async fn enforce_image_signature(
+    client: &reqwest::Client,
+    parsed: &ImageRef,
+    mirror_url: Option<&str>,
+    manifest_digest: Option<&str>,
+    token: &mut Option<String>,
+) -> Result<(), ImageError> {
+    let policy = crate::image_signature::ImageSignaturePolicy::load()
+        .map_err(|e| ImageError::SignaturePolicy(image_name(parsed), e))?;
+    let Some(rule) = policy.requirement(&parsed.registry, &parsed.repository) else {
+        return Ok(());
+    };
+    if !rule.require_signature {
+        return Ok(());
+    }
+    let Some(digest) = manifest_digest else {
+        return Err(ImageError::SignaturePolicy(
+            image_name(parsed),
+            "image manifest digest is missing".to_string(),
+        ));
+    };
+    let ref_tag = crate::image_signature::referrers_tag(digest)
+        .map_err(|e| ImageError::SignaturePolicy(image_name(parsed), e))?;
+    let scheme =
+        if parsed.registry.starts_with("localhost") || parsed.registry.starts_with("127.0.0.1") {
+            "http"
+        } else {
+            "https"
+        };
+    let build_manifest_url = |reference: &str| -> String {
+        if let Some(mirror) = mirror_url {
+            format!(
+                "{}/v2/{}/manifests/{}?ns={}",
+                mirror.trim_end_matches('/'),
+                parsed.repository,
+                reference,
+                parsed.registry
+            )
+        } else {
+            format!(
+                "{scheme}://{}/v2/{}/manifests/{reference}",
+                parsed.registry, parsed.repository
+            )
+        }
+    };
+    let build_blob_url = |blob_digest: &str| -> String {
+        if let Some(mirror) = mirror_url {
+            format!(
+                "{}/v2/{}/blobs/{}?ns={}",
+                mirror.trim_end_matches('/'),
+                parsed.repository,
+                blob_digest,
+                parsed.registry
+            )
+        } else {
+            format!(
+                "{scheme}://{}/v2/{}/blobs/{blob_digest}",
+                parsed.registry, parsed.repository
+            )
+        }
+    };
+    let referrers_api_url = if let Some(mirror) = mirror_url {
+        format!(
+            "{}/v2/{}/referrers/{}?ns={}",
+            mirror.trim_end_matches('/'),
+            parsed.repository,
+            digest,
+            parsed.registry
+        )
+    } else {
+        format!(
+            "{scheme}://{}/v2/{}/referrers/{digest}",
+            parsed.registry, parsed.repository
+        )
+    };
+    let accept_index = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json";
+    let accept_manifest = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+
+    // Try OCI 1.1 Referrers API first; fall back to the OCI 1.1 Referrers tag schema (sha256-<hex>),
+    // which GHCR uses for Cosign v3 Sigstore v0.3 bundles.
+    let index_resp =
+        match get_with_auth(client, &referrers_api_url, Some(accept_index), token).await {
+            Ok(resp) => resp,
+            Err(_) => {
+                let ref_tag_url = build_manifest_url(&ref_tag);
+                get_with_auth(client, &ref_tag_url, Some(accept_index), token)
+                .await
+                .map_err(|e| {
+                    ImageError::SignaturePolicy(
+                        image_name(parsed),
+                        format!(
+                            "required Cosign OCI referrer signature is missing or unavailable: {e}"
+                        ),
+                    )
+                })?
+            }
+        };
+    let index_bytes = index_resp.bytes().await?;
+    let referrers = crate::image_signature::select_signature_referrers(&index_bytes)
+        .map_err(|e| ImageError::SignaturePolicy(image_name(parsed), e))?;
+
+    let mut last_error = "no valid Cosign Sigstore bundle signature found".to_string();
+    for referrer in referrers {
+        let ref_url = build_manifest_url(&referrer.digest);
+        let ref_resp = match get_with_auth(client, &ref_url, Some(accept_manifest), token).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                last_error = format!("referrer manifest download failed: {e}");
+                continue;
+            }
+        };
+        let ref_bytes = ref_resp.bytes().await?;
+        if crate::image_signature::manifest_digest(&ref_bytes) != referrer.digest {
+            last_error = "OCI referrer manifest digest mismatch".to_string();
+            continue;
+        }
+        let layer_digests =
+            match crate::image_signature::extract_bundle_layer_digests(&ref_bytes, digest) {
+                Ok(d) => d,
+                Err(e) => {
+                    last_error = e;
+                    continue;
+                }
+            };
+        for layer_digest in layer_digests {
+            let blob_url = build_blob_url(&layer_digest);
+            let blob_resp = match get_with_auth(client, &blob_url, None, token).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    last_error = format!("Sigstore bundle blob download failed: {e}");
+                    continue;
+                }
+            };
+            let blob_bytes = blob_resp.bytes().await?;
+            if crate::image_signature::manifest_digest(&blob_bytes) != layer_digest {
+                last_error = "Sigstore bundle blob digest mismatch".to_string();
+                continue;
+            }
+            let bundle_json = match std::str::from_utf8(&blob_bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_error = format!("Sigstore bundle blob is not UTF-8: {e}");
+                    continue;
+                }
+            };
+            match crate::image_signature::verify_cosign_dsse_bundle(
+                bundle_json,
+                digest,
+                &rule.identity_regexp,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_error = e,
+            }
+        }
+    }
+    Err(ImageError::SignaturePolicy(image_name(parsed), last_error))
 }
 
 /// Atomically finalizes a staged rootfs directory into `rootfs_dir`, tolerating
@@ -700,6 +957,12 @@ fn remove_existing_path(path: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn apply_mode_best_effort(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        // chmod follows symlinks; never change the mode of a target outside the unpack root.
+        return;
+    }
     let perm = fs::Permissions::from_mode(mode & 0o7777);
     if fs::set_permissions(path, perm).is_err() {
         // Unprivileged extraction may reject setuid/setgid/sticky bits; retry with basic 0o777.
@@ -936,6 +1199,44 @@ mod tests {
         h.set_size(0);
         h.set_mode(0o755);
         b.append_link(&mut h, path, target).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cve_2021_32760_deferred_directory_chmod_does_not_follow_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let layer = tmp.path().join("chmod.tar");
+        {
+            let mut b = Builder::new(File::create(&layer).unwrap());
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Directory);
+            h.set_size(0);
+            h.set_mode(0o500);
+            h.set_cksum();
+            b.append_data(&mut h, "restricted", std::io::empty())
+                .unwrap();
+
+            let mut hs = Header::new_gnu();
+            hs.set_entry_type(EntryType::Symlink);
+            hs.set_size(0);
+            hs.set_mode(0o777);
+            hs.set_cksum();
+            b.append_link(&mut hs, "restricted", &outside).unwrap();
+            b.finish().unwrap();
+        }
+        unpack_layer_tar(&layer, &rootfs, false).unwrap();
+        let mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "deferred directory chmod must not follow a symlink outside the unpack root"
+        );
     }
 
     #[test]
@@ -1192,5 +1493,135 @@ mod fast_copy_tests {
             method,
             FastCopyMethod::Ficlone | FastCopyMethod::CopyFileRange | FastCopyMethod::UserspaceCopy
         ));
+    }
+
+    #[test]
+    fn signed_image_content_must_match_manifest_digest() {
+        let parsed = ImageRef::parse("ghcr.io/tachyk/tachyk:latest").unwrap();
+        let content = b"signed layer";
+        let expected = crate::image_signature::manifest_digest(content);
+        assert!(verify_image_content(&parsed, "image layer", content, &expected).is_ok());
+        assert!(
+            verify_image_content(&parsed, "image layer", b"modified layer", &expected).is_err()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layer");
+        fs::write(&path, content).unwrap();
+        assert_eq!(file_manifest_digest(&path).unwrap(), expected);
+        fs::write(&path, b"modified layer").unwrap();
+        assert_ne!(file_manifest_digest(&path).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn enforce_image_signature_verifies_real_referrers_tag_fallback_and_rejects_unsigned() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const REAL_DIGEST: &str =
+            "sha256:be47cf91bf281ea7cedd71b195fafbf3abcadf3e02b7cb9eb13c6aaae5335fa0";
+        const REF_INDEX: &[u8] = include_bytes!("../testdata/cosign-v3-real/referrers-index.json");
+        const REF_MANIFEST: &[u8] =
+            include_bytes!("../testdata/cosign-v3-real/referrer-manifest.json");
+        const BUNDLE_BLOB: &[u8] =
+            include_bytes!("../testdata/cosign-v3-real/sigstore-bundle.json");
+
+        let ref_manifest_digest = crate::image_signature::manifest_digest(REF_MANIFEST);
+        let bundle_blob_digest = crate::image_signature::manifest_digest(BUNDLE_BLOB);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let ref_tag_path = format!(
+                "/v2/tachyk/tachyk/manifests/sha256-{}",
+                &REAL_DIGEST["sha256:".len()..]
+            );
+            let ref_manifest_path = format!("/v2/tachyk/tachyk/manifests/{ref_manifest_digest}");
+            let bundle_blob_path = format!("/v2/tachyk/tachyk/blobs/{bundle_blob_digest}");
+            for _ in 0..10 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("");
+                let (status, ctype, body): (&str, &str, &[u8]) = if path == ref_tag_path {
+                    (
+                        "200 OK",
+                        "application/vnd.oci.image.index.v1+json",
+                        REF_INDEX,
+                    )
+                } else if path == ref_manifest_path {
+                    (
+                        "200 OK",
+                        "application/vnd.oci.image.manifest.v1+json",
+                        REF_MANIFEST,
+                    )
+                } else if path == bundle_blob_path {
+                    (
+                        "200 OK",
+                        "application/vnd.dev.sigstore.bundle.v0.3+json",
+                        BUNDLE_BLOB,
+                    )
+                } else {
+                    ("404 Not Found", "application/json", b"{}")
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}
+Content-Type: {ctype}
+Content-Length: {}
+Connection: close
+
+",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let parsed = ImageRef::parse("ghcr.io/tachyk/tachyk:main").unwrap();
+        let mirror = format!("http://{addr}");
+        let mut token = None;
+
+        // 1. Valid real published Cosign v3 signature (Referrers API returns 404 -> falls back to sha256-<hex> tag)
+        enforce_image_signature(
+            &client,
+            &parsed,
+            Some(&mirror),
+            Some(REAL_DIGEST),
+            &mut token,
+        )
+        .await
+        .expect("real published Cosign v3 referrer bundle must verify via mirror");
+
+        // 2. Missing signature for an unsigned digest fails closed
+        let unsigned_digest =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let err = enforce_image_signature(
+            &client,
+            &parsed,
+            Some(&mirror),
+            Some(unsigned_digest),
+            &mut token,
+        )
+        .await
+        .expect_err("unsigned ghcr.io/tachyk image must be refused");
+        assert!(
+            err.to_string().contains("signature"),
+            "unexpected error: {err}"
+        );
+
+        server.abort();
     }
 }

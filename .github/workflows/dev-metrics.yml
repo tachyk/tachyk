@@ -1,0 +1,90 @@
+name: Dev Metrics & Dashboards
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  # Trusted refresh only: jobs skip pull request runs and check out main
+  # without persisting credentials or downloading artifacts from other runs.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows:
+      - ci
+      - release
+      - defensive-security
+    types:
+      - completed
+  push:
+    branches:
+      - main
+    paths:
+      - "deploy/observability/**"
+      - "xtask/src/dev_metrics*.rs"
+      - "xtask/src/crm_analytics.rs"
+      - "xtask/src/github_cache.rs"
+      - ".github/workflows/dev-metrics.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_target' || github.event.workflow_run.head_repository.full_name != github.repository)) && format('dev-metrics-skipped-{0}', github.run_id) || 'dev-metrics-main' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read # Read workflow runs and job results for CI metrics.
+  security-events: read # Read open code scanning alerts for security metrics.
+
+jobs:
+  collect-and-provision:
+    name: Collect dev metrics and provision dashboards
+    if: >-
+      github.repository == 'tachyk/tachyk' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.event != 'pull_request' &&
+        github.event.workflow_run.event != 'pull_request_target'))
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer] # zizmor: ignore[self-hosted-runner]
+    environment: observability
+    timeout-minutes: 30
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dev-metrics
+
+      - name: Collect and push engineering metrics
+        env:
+          METRICS_GITHUB_TOKEN: ${{ secrets.OBS_GITHUB_READONLY_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.OBS_GITHUB_TOKEN }}
+          HCLOUD_TOKEN: ${{ secrets.OBS_HCLOUD_TOKEN }}
+          SCW_SECRET_KEY: ${{ secrets.OBS_SCW_SECRET_KEY }}
+          FLY_API_TOKEN: ${{ secrets.OBS_FLY_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.OBS_CLOUDFLARE_API_TOKEN }}
+          METRICS_WRITE_URL: ${{ secrets.METRICS_WRITE_URL }}
+          METRICS_WRITE_USER: ${{ secrets.METRICS_WRITE_USER }}
+          METRICS_WRITE_PASSWORD: ${{ secrets.METRICS_WRITE_PASSWORD }}
+          METRICS_CA_CERT_PEM: ${{ secrets.METRICS_CA_CERT_PEM }}
+        run: cargo xtask dev-metrics collect --backfill-days 30
+
+      - name: Provision Grafana dashboards and alert rules on main
+        if: github.ref == 'refs/heads/main'
+        env:
+          GRAFANA_URL: ${{ secrets.GRAFANA_URL }}
+          GRAFANA_TOKEN: ${{ secrets.GRAFANA_OBS_TOKEN }}
+        run: |
+          cargo xtask dev-metrics provision-dashboards --dir deploy/observability/dashboards
+          cargo xtask dev-metrics provision-alerts --file deploy/observability/alerts/rules.json

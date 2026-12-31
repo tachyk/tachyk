@@ -71,6 +71,25 @@ fn node_problem_detector_config() -> tachyk_agent::node_problem_detector::NodePr
     NODE_PROBLEM_DETECTOR_CLI.get().cloned().unwrap_or_default()
 }
 
+/// Opt-in cloud provider mode set from CLI flags (defaults to None).
+static CLOUD_PROVIDER_CLI: std::sync::OnceLock<tachyk_agent::cloud_metadata::CloudProviderMode> =
+    std::sync::OnceLock::new();
+
+/// Records `--cloud-provider` parsed by the CLI before the agent starts.
+pub fn set_cloud_provider_cli(mode: tachyk_agent::cloud_metadata::CloudProviderMode) {
+    let _ = CLOUD_PROVIDER_CLI.set(mode);
+}
+
+fn cloud_provider_mode() -> tachyk_agent::cloud_metadata::CloudProviderMode {
+    if let Some(&mode) = CLOUD_PROVIDER_CLI.get() {
+        return mode;
+    }
+    std::env::var("TACHYK_CLOUD_PROVIDER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(tachyk_agent::cloud_metadata::CloudProviderMode::None)
+}
+
 fn registry_mirror_url() -> Option<String> {
     if let Some(v) = REGISTRY_MIRROR_CLI.get() {
         return v.clone();
@@ -116,7 +135,20 @@ fn overlay_settings() -> tachyk_agent::overlay_sync::OverlaySettings {
     }
 }
 
-/// Runs the agent until Ctrl-C, with overlay peer sync alongside it when enabled.
+fn should_run_builtin_service_proxy() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        (unsafe { libc::geteuid() }) == 0
+            && std::env::var("TACHYK_AGENT_SERVICE_PROXY").as_deref() != Ok("0")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Runs the agent until Ctrl-C, with overlay peer sync and built-in ClusterIP/NodePort
+/// Service proxy reconciliation alongside it when enabled.
 async fn run_with_overlay(
     agent: std::sync::Arc<NodeAgent>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -128,6 +160,46 @@ async fn run_with_overlay(
             agent.node_name()
         );
     }
+
+    let (svc_stop_tx, svc_tasks) = if should_run_builtin_service_proxy() {
+        let registry = tachyk_net::EndpointRegistry::new();
+        let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+        let mut rx_sync = stop_tx.subscribe();
+        let mut rx_proxy = stop_tx.subscribe();
+        let ep = agent.endpoint().clone();
+        let reg_sync = std::sync::Arc::clone(&registry);
+        let sync_task = tokio::spawn(async move {
+            tachyk_net::run_registry_sync(ep, reg_sync, async move {
+                let _ = rx_sync.recv().await;
+            })
+            .await;
+        });
+        let svc_proxy = tachyk_net::ServiceProxyReconciler::new(
+            registry,
+            tachyk_net::ServiceProxyConfig {
+                cluster_dns_ip: None,
+                dns_target: None,
+                masquerade_mark: 0x4000,
+                enable_ebpf_lb: false,
+                ..Default::default()
+            },
+        );
+        let proxy_task = tokio::spawn(async move {
+            svc_proxy
+                .run(async move {
+                    let _ = rx_proxy.recv().await;
+                })
+                .await;
+        });
+        println!(
+            "service proxy started: node={} mode=builtin (ClusterIP/NodePort NAT)",
+            agent.node_name()
+        );
+        (Some(stop_tx), Some((sync_task, proxy_task)))
+    } else {
+        (None, None)
+    };
+
     let result = std::sync::Arc::clone(&agent)
         .run(async {
             #[cfg(unix)]
@@ -151,6 +223,12 @@ async fn run_with_overlay(
             }
         })
         .await;
+    if let Some(tx) = svc_stop_tx {
+        let _ = tx.send(());
+    }
+    if let Some((sync_task, proxy_task)) = svc_tasks {
+        let _ = tokio::join!(sync_task, proxy_task);
+    }
     if let Some(handle) = overlay {
         handle.shutdown().await;
     }
@@ -201,6 +279,7 @@ pub async fn run_agent_command_with_ip(
         registry_mirror: registry_mirror_url(),
         gpu: gpu_settings(),
         node_problem_detector: node_problem_detector_config(),
+        cloud_provider: cloud_provider_mode(),
     };
 
     let agent = NodeAgent::new(cfg)?;
@@ -256,6 +335,7 @@ pub async fn run_agent_command(
         registry_mirror: registry_mirror_url(),
         gpu: gpu_settings(),
         node_problem_detector: node_problem_detector_config(),
+        cloud_provider: cloud_provider_mode(),
     };
 
     {

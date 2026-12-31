@@ -187,6 +187,35 @@ pub enum HttpScheme {
     Https,
 }
 
+/// TLS settings for an HTTPS `httpGet` probe or lifecycle hook.
+///
+/// By default tachyk behaves like the Kubernetes kubelet, which skips
+/// certificate verification for HTTPS probes (see
+/// `pkg/probe/http/http.go`, `InsecureSkipVerify: true`). Setting `verify`
+/// to `true` turns on full rustls verification: the certificate chain must
+/// lead to a trusted root, the certificate must be valid at the current
+/// time, and the host name (or `server_name`, if set) must match the
+/// certificate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeTls {
+    /// Verify the server certificate. Default `false` (kubelet-compatible).
+    #[serde(default)]
+    pub verify: bool,
+    /// PEM CA bundle used as the only trust anchors when `verify` is true.
+    /// When absent, the Mozilla root set built into the TLS stack is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
+    /// Name sent as SNI and checked against the certificate instead of the
+    /// probe host. Useful when the probe connects to a pod IP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    /// Set when the probe's TLS annotations are invalid or reference a
+    /// missing CA bundle. The probe then fails without connecting, so a
+    /// configuration mistake never silently falls back to no verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProbeAction {
     HttpGet {
@@ -197,6 +226,9 @@ pub enum ProbeAction {
         scheme: HttpScheme,
         #[serde(default)]
         headers: BTreeMap<String, String>,
+        /// TLS policy for `scheme: HTTPS`. The default keeps the kubelet behavior.
+        #[serde(default)]
+        tls: ProbeTls,
     },
     TcpSocket {
         host: String,
@@ -409,7 +441,8 @@ impl PodLifecycleConfig {
                 }
                 wrapped.push("exec".to_string());
                 wrapped.push(cid.to_string());
-                wrapped.push("--".to_string());
+                // crun treats a literal "--" as the executable name, so the
+                // container command follows the container id directly.
                 wrapped.append(command);
                 *command = wrapped;
                 *working_dir = None;
@@ -522,7 +555,8 @@ impl PodProbeConfig {
                 }
                 wrapped.push("exec".to_string());
                 wrapped.push(cid.to_string());
-                wrapped.push("--".to_string());
+                // crun treats a literal "--" as the executable name, so the
+                // container command follows the container id directly.
                 wrapped.append(command);
                 *command = wrapped;
                 *working_dir = None;
@@ -568,9 +602,10 @@ pub async fn execute_probe(action: &ProbeAction, timeout: Duration) -> ProbeChec
             path,
             scheme,
             headers,
+            tls,
         } => match scheme {
             HttpScheme::Http => http_get_plain(host, *port, path, headers, timeout).await,
-            HttpScheme::Https => http_get_tls(host, *port, path, headers, timeout).await,
+            HttpScheme::Https => http_get_tls(host, *port, path, headers, tls, timeout).await,
         },
         ProbeAction::Exec {
             command,
@@ -938,34 +973,152 @@ fn ensure_rustls_crypto_provider() {
     });
 }
 
+/// Upper bound for a CA bundle accepted by an HTTPS probe.
+const MAX_PROBE_CA_PEM_BYTES: usize = 1024 * 1024;
+
+fn is_valid_tls_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':' | b'_'))
+}
+
+fn format_url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+/// Builds the HTTP client for the kubelet-compatible default path of HTTPS
+/// probes: the TLS handshake is performed, but the server certificate is not
+/// verified.
+///
+/// This is intentional and matches upstream Kubernetes. The kubelet documents
+/// that "If scheme field is set to HTTPS, the kubelet sends an HTTPS request
+/// skipping the certificate verification", and
+/// `pkg/probe/http/http.go` sets `InsecureSkipVerify: true`. Workloads rely on
+/// this because probe endpoints commonly serve self-signed certificates or
+/// certificates issued for a different name than the pod IP the probe connects
+/// to. Changing the default would break those workloads.
+///
+/// The exception is narrow: it applies only to `httpGet` probes and lifecycle
+/// hooks with `scheme: HTTPS` that do not opt in to verification through the
+/// `probes.tachyk.dev/<probe>-tls-verify` annotation. The request carries only
+/// the configured probe headers, does not follow redirects, and only the HTTP
+/// status code is used. Probes that opt in use
+/// [`verified_https_probe_client`] instead.
+fn kubelet_compatible_unverified_https_probe_client(
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    // Intentional: kubelet parity for the default HTTPS probe. Opt-in verification is available per probe (code scanning alert #4).
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("https client init failed: {e}"))
+}
+
+/// Builds the HTTP client for HTTPS probes that opt in to certificate
+/// verification. rustls verifies the chain against the supplied CA bundle (or
+/// the built-in Mozilla roots when none is supplied), checks the validity
+/// period, and checks that the host name matches the certificate.
+async fn verified_https_probe_client(
+    host: &str,
+    port: u16,
+    tls: &ProbeTls,
+    timeout: Duration,
+) -> Result<(reqwest::Client, String), String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none());
+
+    if let Some(ca_pem) = tls.ca_pem.as_deref() {
+        if ca_pem.len() > MAX_PROBE_CA_PEM_BYTES {
+            return Err("https probe CA bundle is too large".to_string());
+        }
+        let roots = reqwest::Certificate::from_pem_bundle(ca_pem.as_bytes())
+            .map_err(|e| format!("https probe CA bundle is invalid: {e}"))?;
+        if roots.is_empty() {
+            return Err("https probe CA bundle contains no certificates".to_string());
+        }
+        // Trust only the referenced bundle, not the public root set.
+        builder = builder.tls_built_in_root_certs(false);
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
+    }
+
+    let request_host = match tls.server_name.as_deref() {
+        Some(name) => {
+            let name = name.trim_start_matches('[').trim_end_matches(']');
+            if !is_valid_tls_server_name(name) {
+                return Err("https probe TLS server name is invalid".to_string());
+            }
+            if name != host {
+                // Connect to the probe target, but send `name` as SNI and
+                // verify the certificate against `name`.
+                let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+                    .await
+                    .map_err(|e| format!("https probe host lookup failed: {e}"))?
+                    .collect();
+                if addrs.is_empty() {
+                    return Err("https probe host lookup returned no addresses".to_string());
+                }
+                builder = builder.resolve_to_addrs(name, &addrs);
+            }
+            name
+        }
+        None => host,
+    };
+
+    let client = builder
+        .build()
+        .map_err(|e| format!("https client init failed: {e}"))?;
+    Ok((client, request_host.to_string()))
+}
+
 async fn http_get_tls(
     host: &str,
     port: u16,
     path: &str,
     headers: &BTreeMap<String, String>,
+    tls: &ProbeTls,
     timeout: Duration,
 ) -> Result<String, String> {
     ensure_rustls_crypto_provider();
+    if let Some(err) = tls.config_error.as_deref() {
+        return Err(format!("https probe TLS configuration error: {err}"));
+    }
     let req_path = if path.starts_with('/') {
         path.to_string()
     } else {
         format!("/{path}")
     };
-    let url = format!("https://{host}:{port}{req_path}");
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .danger_accept_invalid_certs(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("https client init failed: {e}"))?;
+    let (client, url_host) = if tls.verify {
+        verified_https_probe_client(host, port, tls, timeout).await?
+    } else {
+        (
+            kubelet_compatible_unverified_https_probe_client(timeout)?,
+            host.to_string(),
+        )
+    };
+    let url = format!("https://{}:{port}{req_path}", format_url_host(&url_host));
     let mut req = client.get(&url);
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("https request failed: {e}"))?;
+    let resp = req.send().await.map_err(|e| {
+        if tls.verify {
+            format!("https request failed (certificate verification enabled): {e}")
+        } else {
+            format!("https request failed: {e}")
+        }
+    })?;
     let code = resp.status().as_u16();
     if (200..400).contains(&code) {
         Ok(format!("HTTPS {code}"))
@@ -1406,6 +1559,7 @@ mod tests {
             path: "/readyz".to_string(),
             scheme: HttpScheme::Http,
             headers: BTreeMap::new(),
+            tls: Default::default(),
         })
         .with_timings(
             Duration::from_millis(5),
@@ -1527,6 +1681,7 @@ mod tests {
                 path: "/readyz".to_string(),
                 scheme: HttpScheme::Https,
                 headers: BTreeMap::new(),
+                tls: Default::default(),
             })),
         };
         cfg.rewrite_exec_for_oci(
@@ -1548,7 +1703,6 @@ mod tests {
                         "/var/lib/tachyk/.oci-state".to_string(),
                         "exec".to_string(),
                         "ctr-123".to_string(),
-                        "--".to_string(),
                         "cat".to_string(),
                         "/tmp/healthy".to_string()
                     ]
@@ -1580,6 +1734,7 @@ mod tests {
             path: "/readyz".to_string(),
             scheme: HttpScheme::Https,
             headers: BTreeMap::new(),
+            tls: Default::default(),
         };
         let out = execute_probe(&action, Duration::from_secs(2)).await;
         assert!(!out.success);
@@ -1665,6 +1820,7 @@ mod tests {
                 path: "/healthz".to_string(),
                 scheme: HttpScheme::Http,
                 headers,
+                tls: Default::default(),
             },
             Duration::from_secs(2),
         )
@@ -1707,6 +1863,7 @@ mod tests {
                 path: "/started".to_string(),
                 scheme: HttpScheme::Http,
                 headers: BTreeMap::new(),
+                tls: Default::default(),
             }),
             sleep_seconds: None,
         };
@@ -1760,19 +1917,18 @@ mod tests {
                     ..
                 }) => {
                     assert_eq!(
-                        &command[..6],
+                        &command[..5],
                         &[
                             "/usr/local/bin/crun",
                             "--root",
                             "/var/lib/tachyk/.oci-state",
                             "exec",
                             "ctr-hook-1",
-                            "--",
                         ],
-                        "{name} must separate OCI exec flags from container command with --"
+                        "{name} must pass the container command directly to crun exec"
                     );
-                    assert_eq!(command[6], "sh");
-                    assert_eq!(command[7], "-c");
+                    assert_eq!(command[5], "sh");
+                    assert_eq!(command[6], "-c");
                     assert!(working_dir.is_none());
                 }
                 other => panic!("expected Exec action for {name}, got {other:?}"),
@@ -1999,5 +2155,300 @@ mod tests {
             "connection reset without a response must fail: {result:?}"
         );
         srv.abort();
+    }
+
+    // HTTPS probe TLS verification tests.
+    //
+    // Certificates are generated at test runtime so the tests never depend on
+    // stored private keys or expire with fixed certificate validity periods.
+    struct ProbeTlsFixtures {
+        ca1: String,
+        ca2: String,
+        good: (String, String),
+        wronghost: (String, String),
+        expired: (String, String),
+    }
+
+    fn probe_tls_fixtures() -> &'static ProbeTlsFixtures {
+        static FIXTURES: std::sync::OnceLock<ProbeTlsFixtures> = std::sync::OnceLock::new();
+        FIXTURES.get_or_init(|| {
+            use rcgen::{
+                BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer,
+                KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+            };
+
+            let epoch = std::time::SystemTime::UNIX_EPOCH;
+            let day = Duration::from_secs(86_400);
+            let now = std::time::SystemTime::now();
+
+            let make_ca = |name: &str| {
+                let mut params = CertificateParams::default();
+                params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+                let mut dn = DistinguishedName::new();
+                dn.push(DnType::CommonName, name);
+                params.distinguished_name = dn;
+                params.not_before = (epoch + day * 365).into();
+                params.not_after = (now + day * 2).into();
+                let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+                let cert = params.self_signed(&key).unwrap();
+                (cert.pem(), Issuer::new(params, key))
+            };
+            let (ca1, issuer) = make_ca("probe-test-ca1");
+            let (ca2, _) = make_ca("probe-test-ca2");
+
+            let make_leaf = |names: Vec<String>, expired: bool| {
+                let mut params = CertificateParams::new(names).unwrap();
+                if expired {
+                    params.not_before = (epoch + day * 18_262).into();
+                    params.not_after = (epoch + day * 18_263).into();
+                } else {
+                    params.not_before = (now - day).into();
+                    params.not_after = (now + day).into();
+                }
+                let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+                let cert = params.signed_by(&key, &issuer).unwrap();
+                (cert.pem(), key.serialize_pem())
+            };
+
+            ProbeTlsFixtures {
+                ca1,
+                ca2,
+                good: make_leaf(
+                    vec!["probe.test".to_string(), "127.0.0.1".to_string()],
+                    false,
+                ),
+                wronghost: make_leaf(vec!["other.test".to_string()], false),
+                expired: make_leaf(
+                    vec!["probe.test".to_string(), "127.0.0.1".to_string()],
+                    true,
+                ),
+            }
+        })
+    }
+
+    fn pem_certs(pem: &str) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+        use rustls::pki_types::pem::PemObject;
+        rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
+            .map(|c| c.unwrap())
+            .collect()
+    }
+
+    fn pem_key(pem: &str) -> rustls::pki_types::PrivateKeyDer<'static> {
+        use rustls::pki_types::pem::PemObject;
+        rustls::pki_types::PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap()
+    }
+
+    /// Starts a local HTTPS server that answers every request with 200.
+    async fn spawn_https_probe_server(cert_pem: &str, key_pem: &str) -> u16 {
+        ensure_rustls_crypto_provider();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(pem_certs(cert_pem), pem_key(key_pem))
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let _ = tls.read(&mut buf).await;
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    fn https_action(port: u16, tls: ProbeTls) -> ProbeAction {
+        ProbeAction::HttpGet {
+            host: "127.0.0.1".to_string(),
+            port,
+            path: "/healthz".to_string(),
+            scheme: HttpScheme::Https,
+            headers: BTreeMap::new(),
+            tls,
+        }
+    }
+
+    fn verify_with_ca(ca: &str) -> ProbeTls {
+        ProbeTls {
+            verify: true,
+            ca_pem: Some(ca.to_string()),
+            ..ProbeTls::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn https_probe_default_skips_certificate_verification_like_kubelet() {
+        let port =
+            spawn_https_probe_server(&probe_tls_fixtures().good.0, &probe_tls_fixtures().good.1)
+                .await;
+        // Default policy: no verification, so an untrusted certificate passes.
+        let out = execute_probe(
+            &https_action(port, ProbeTls::default()),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(out.success, "default HTTPS probe should pass: {out:?}");
+
+        let explicit_off = ProbeTls {
+            verify: false,
+            ..ProbeTls::default()
+        };
+        let out = execute_probe(&https_action(port, explicit_off), Duration::from_secs(5)).await;
+        assert!(out.success, "verify=false should keep the default: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn https_probe_legacy_json_without_tls_keeps_default() {
+        let action: ProbeAction = serde_json::from_str(
+            r#"{"HttpGet":{"host":"127.0.0.1","port":1,"path":"/","scheme":"Https","headers":{}}}"#,
+        )
+        .unwrap();
+        match action {
+            ProbeAction::HttpGet { tls, .. } => assert_eq!(tls, ProbeTls::default()),
+            other => panic!("unexpected action {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn https_probe_verify_accepts_certificate_from_trusted_ca() {
+        let port =
+            spawn_https_probe_server(&probe_tls_fixtures().good.0, &probe_tls_fixtures().good.1)
+                .await;
+        let out = execute_probe(
+            &https_action(port, verify_with_ca(&probe_tls_fixtures().ca1)),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(out.success, "trusted certificate should pass: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn https_probe_verify_rejects_wrong_ca() {
+        let port =
+            spawn_https_probe_server(&probe_tls_fixtures().good.0, &probe_tls_fixtures().good.1)
+                .await;
+        let out = execute_probe(
+            &https_action(port, verify_with_ca(&probe_tls_fixtures().ca2)),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            !out.success,
+            "certificate from another CA must fail: {out:?}"
+        );
+
+        // Without a custom bundle the built-in public roots are used, which do
+        // not include the test CA either.
+        let out = execute_probe(
+            &https_action(
+                port,
+                ProbeTls {
+                    verify: true,
+                    ..ProbeTls::default()
+                },
+            ),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!out.success, "untrusted certificate must fail: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn https_probe_verify_rejects_wrong_hostname() {
+        let port = spawn_https_probe_server(
+            &probe_tls_fixtures().wronghost.0,
+            &probe_tls_fixtures().wronghost.1,
+        )
+        .await;
+        let out = execute_probe(
+            &https_action(port, verify_with_ca(&probe_tls_fixtures().ca1)),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!out.success, "host name mismatch must fail: {out:?}");
+
+        // With the matching server name, SNI and host name verification succeed.
+        let mut tls = verify_with_ca(&probe_tls_fixtures().ca1);
+        tls.server_name = Some("other.test".to_string());
+        let out = execute_probe(&https_action(port, tls), Duration::from_secs(5)).await;
+        assert!(out.success, "matching server name should pass: {out:?}");
+
+        // A server name that does not match the certificate still fails.
+        let mut tls = verify_with_ca(&probe_tls_fixtures().ca1);
+        tls.server_name = Some("probe.test".to_string());
+        let out = execute_probe(&https_action(port, tls), Duration::from_secs(5)).await;
+        assert!(!out.success, "wrong server name must fail: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn https_probe_verify_rejects_expired_certificate() {
+        let port = spawn_https_probe_server(
+            &probe_tls_fixtures().expired.0,
+            &probe_tls_fixtures().expired.1,
+        )
+        .await;
+        let out = execute_probe(
+            &https_action(port, verify_with_ca(&probe_tls_fixtures().ca1)),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!out.success, "expired certificate must fail: {out:?}");
+
+        // The kubelet-compatible default still accepts it.
+        let out = execute_probe(
+            &https_action(port, ProbeTls::default()),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(out.success, "default HTTPS probe should pass: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn https_probe_configuration_error_fails_closed() {
+        let port =
+            spawn_https_probe_server(&probe_tls_fixtures().good.0, &probe_tls_fixtures().good.1)
+                .await;
+        let tls = ProbeTls {
+            verify: true,
+            config_error: Some("CA bundle configmap 'missing' not found".to_string()),
+            ..ProbeTls::default()
+        };
+        let out = execute_probe(&https_action(port, tls), Duration::from_secs(5)).await;
+        assert!(
+            !out.success,
+            "configuration errors must fail the probe: {out:?}"
+        );
+        assert!(out.detail.contains("configuration error"), "{out:?}");
+
+        let tls = ProbeTls {
+            verify: true,
+            ca_pem: Some("not a certificate".to_string()),
+            ..ProbeTls::default()
+        };
+        let out = execute_probe(&https_action(port, tls), Duration::from_secs(5)).await;
+        assert!(
+            !out.success,
+            "invalid CA bundle must fail the probe: {out:?}"
+        );
     }
 }

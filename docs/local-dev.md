@@ -1,5 +1,7 @@
 # Local Development and CI (`tachyk dev`)
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk dev` boots a complete, isolated single-node Kubernetes API server, in-memory store, scheduler, and deployment reconciler directly as a native process on `127.0.0.1`. It requires no Docker daemon, no container-in-container image pulls, and no manual TLS or kubeconfig flags.
 
 ## Quickstart
@@ -70,11 +72,18 @@ Because `tachyk dev` needs no Docker daemon or nested container runtime, it work
 ```yaml
 jobs:
   integration:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install tachyk
-        run: curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
+        run: |
+          curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh
+          curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json
+          cosign verify-blob --bundle install.sh.sigstore.json \
+            --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            install.sh
+          sh install.sh --version v0.5.1 --verify-cosign
       - name: Start ephemeral local cluster with test manifests
         run: |
           tachyk dev up \
@@ -108,3 +117,23 @@ jobs:
 | CI cleanup | `--ephemeral` auto-removes temp directory on exit, or `tachyk dev reset` | `kind delete cluster` / `k3d cluster delete` |
 
 Use `tachyk dev` when you want fast local API/controller/manifest iteration and CI integration tests without Docker-in-Docker overhead. For full multi-container node-agent or kernel-level CNI/overlay tests, run `tachyk serve` and `tachyk agent` on Linux hosts or VMs as described in [Node Agent and Runtime](node-agent.md) and [Networking](networking.md).
+
+## Manual Control Plane and Benchmarks
+
+To run the control plane manually with the Kubernetes HTTP shim enabled, apply manifests, or run the built-in benchmark suite on your own hardware:
+
+```bash
+# Start the control plane with the kubectl/Helm HTTP shim enabled
+tachyk serve --listen 127.0.0.1:7443 --k8s-http 127.0.0.1:8080 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt --data-dir /tmp/tachyk-data
+
+# Apply standard Kubernetes manifests directly or via kubectl
+tachyk apply -f deployment.yaml --addr 127.0.0.1:7443 --tls-ca /var/lib/tachyk/pki/ca.crt --tls-cert /var/lib/tachyk/pki/admin.crt --tls-key /var/lib/tachyk/pki/admin.key
+kubectl --server=https://127.0.0.1:8080 --certificate-authority=/var/lib/tachyk/pki/ca.crt --client-certificate=/var/lib/tachyk/pki/admin.crt --client-key=/var/lib/tachyk/pki/admin.key get pods -A
+
+# Run the built-in benchmark suite on your own hardware
+tachyk bench --data-dir /tmp/tachyk-bench
+```
+
+For a single-node cluster from `main`, start the control plane with `--scheduler` and run `sudo tachyk agent --node node-1 --addr 127.0.0.1:7443 --runtime oci --work-dir /var/lib/tachyk/work`. The agent sets up per-pod networking and ClusterIP and NodePort Service routing without requiring `--overlay`.
+
+On Linux, unprivileged `tachyk dev` and `tachyk agent` map subordinate user and group IDs when `newuidmap` and `newgidmap` are available, so multi-UID images such as `nginx` can run without root. Per-pod network namespaces and ClusterIP Service routing on a single node require running `tachyk agent` as root; see [Node Agent and Runtime](node-agent.md).

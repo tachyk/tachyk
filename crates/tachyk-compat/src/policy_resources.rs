@@ -1179,14 +1179,130 @@ const PSS_RESTRICTED_ALLOWED_VOLUMES: &[&str] = &[
     "secret",
 ];
 
+/// Default Kubernetes namespaces exempted from cluster-wide Pod Security Admission enforcement.
+pub const DEFAULT_PSA_EXEMPT_NAMESPACES: &[&str] = &[
+    "kube-system",
+    "kube-public",
+    "kube-node-lease",
+    "tachyk-system",
+];
+
+/// Cluster-wide Pod Security Standards enforcement profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PodSecurityLevel {
+    /// No cluster-wide Pod Security restriction unless a namespace sets an explicit label.
+    Privileged,
+    /// Prevent known privilege escalations while allowing common workloads.
+    Baseline,
+    /// Enforce current Pod hardening best practices (non-root, drop ALL capabilities, no privilege escalation).
+    #[default]
+    Restricted,
+}
+
+impl PodSecurityLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Privileged => "privileged",
+            Self::Baseline => "baseline",
+            Self::Restricted => "restricted",
+        }
+    }
+}
+
+impl std::str::FromStr for PodSecurityLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "privileged" => Ok(Self::Privileged),
+            "baseline" => Ok(Self::Baseline),
+            "restricted" => Ok(Self::Restricted),
+            other => Err(format!(
+                "invalid pod security level '{other}' (expected restricted, baseline, or privileged)"
+            )),
+        }
+    }
+}
+
+/// Probes whether the current Linux kernel supports unprivileged user namespaces for pods.
+pub fn probe_user_namespaces_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !std::path::Path::new("/proc/self/ns/user").exists() {
+            return false;
+        }
+        if let Ok(max_ns) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
+            && max_ns.trim().parse::<u64>().unwrap_or(0) == 0
+        {
+            return false;
+        }
+        if let Ok(unpriv) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+            && unpriv.trim() == "0"
+        {
+            return false;
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Applies secure pod admission defaults before Pod Security validation:
+/// - Sets `spec.securityContext.seccompProfile.type = "RuntimeDefault"` when no pod seccompProfile is set.
+/// - Sets `spec.hostUsers = false` on non-exempt namespaces when supported by the kernel and no host namespaces are requested.
+pub(crate) fn apply_pod_security_defaults(
+    pod: &mut Value,
+    ns: &str,
+    apply_seccomp_default: bool,
+    apply_userns_default: bool,
+    exempt_namespaces: &[String],
+) {
+    let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let is_exempt = exempt_namespaces.iter().any(|e| e == ns);
+
+    if apply_seccomp_default {
+        let has_pod_seccomp = spec
+            .get("securityContext")
+            .and_then(|sc| sc.get("seccompProfile"))
+            .is_some_and(|sp| !sp.is_null());
+        if !has_pod_seccomp {
+            let sc = spec
+                .entry("securityContext".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(sc_obj) = sc.as_object_mut() {
+                sc_obj.insert(
+                    "seccompProfile".to_string(),
+                    json!({ "type": "RuntimeDefault" }),
+                );
+            }
+        }
+    }
+
+    if apply_userns_default && !is_exempt {
+        let has_host_users = spec.get("hostUsers").is_some_and(|v| !v.is_null());
+        let uses_host_ns = spec.get("hostNetwork").and_then(Value::as_bool) == Some(true)
+            || spec.get("hostPID").and_then(Value::as_bool) == Some(true)
+            || spec.get("hostIPC").and_then(Value::as_bool) == Some(true);
+        if !has_host_users && !uses_host_ns {
+            spec.insert("hostUsers".to_string(), Value::Bool(false));
+        }
+    }
+}
+
 /// Enforces Kubernetes Pod Security Standards (`baseline` or `restricted`) based on the
-/// namespace's `pod-security.kubernetes.io/enforce` label, or defaults to `baseline` when
-/// strict multi-tenancy isolation is enabled (cluster-wide or via `tachyk.dev/tenant-isolation=strict`).
+/// namespace's `pod-security.kubernetes.io/enforce` label, cluster-wide `default_level`,
+/// or `baseline` when strict multi-tenancy isolation is enabled.
 pub(crate) fn validate_pod_security_standards(
     store: &Store,
     ns: &str,
     pod: &Value,
     cluster_multi_tenancy_isolation: bool,
+    default_level: PodSecurityLevel,
+    exempt_namespaces: &[String],
 ) -> Result<(), String> {
     let ns_key = format!("k8s/v1/namespaces/_cluster/{ns}");
     let ns_obj = store
@@ -1215,13 +1331,24 @@ pub(crate) fn validate_pod_security_standards(
         label_strict || ann_strict
     });
 
-    let is_system_ns = matches!(ns, "kube-system" | "kube-public" | "kube-node-lease");
+    let is_exempt =
+        exempt_namespaces.iter().any(|e| e == ns) || DEFAULT_PSA_EXEMPT_NAMESPACES.contains(&ns);
     let level = match explicit_level {
         Some("privileged") => return Ok(()),
         Some("baseline") => "baseline",
         Some("restricted") => "restricted",
-        _ if (cluster_multi_tenancy_isolation || ns_strict) && !is_system_ns => "baseline",
-        _ => return Ok(()),
+        _ if is_exempt => return Ok(()),
+        _ => match default_level {
+            PodSecurityLevel::Restricted => "restricted",
+            PodSecurityLevel::Baseline => "baseline",
+            PodSecurityLevel::Privileged => {
+                if cluster_multi_tenancy_isolation || ns_strict {
+                    "baseline"
+                } else {
+                    return Ok(());
+                }
+            }
+        },
     };
 
     let Some(spec) = pod.get("spec") else {
@@ -1271,14 +1398,16 @@ pub(crate) fn validate_pod_security_standards(
     let pod_run_as_user = pod_sc
         .and_then(|sc| sc.get("runAsUser"))
         .and_then(Value::as_u64);
-    let pod_seccomp = pod_sc
-        .and_then(|sc| sc.get("seccompProfile"))
+    let pod_seccomp_obj = pod_sc.and_then(|sc| sc.get("seccompProfile"));
+    let pod_seccomp = pod_seccomp_obj
         .and_then(|sp| sp.get("type"))
         .and_then(Value::as_str);
+    let pod_localhost_profile = pod_seccomp_obj
+        .and_then(|sp| sp.get("localhostProfile"))
+        .and_then(Value::as_str);
 
-    if pod_seccomp == Some("Unconfined") {
-        violations
-            .push("seccompProfile (pod seccompProfile.type=Unconfined is forbidden)".to_string());
+    if let Some(reason) = validate_seccomp_profile_field(pod_seccomp, pod_localhost_profile) {
+        violations.push(format!("seccompProfile (pod {reason})"));
     }
     if level == "restricted" && pod_run_as_user == Some(0) {
         violations.push("runAsUser=0 (pod must not run as root)".to_string());
@@ -1315,14 +1444,15 @@ pub(crate) fn validate_pod_security_standards(
                     "procMount (container \"{cname}\" must not set procMount=Unmasked)"
                 ));
             }
-            let c_seccomp = sc
-                .and_then(|s| s.get("seccompProfile"))
+            let c_seccomp_obj = sc.and_then(|s| s.get("seccompProfile"));
+            let c_seccomp = c_seccomp_obj
                 .and_then(|sp| sp.get("type"))
                 .and_then(Value::as_str);
-            if c_seccomp == Some("Unconfined") {
-                violations.push(format!(
-                    "seccompProfile (container \"{cname}\" must not set seccompProfile.type=Unconfined)"
-                ));
+            let c_localhost_profile = c_seccomp_obj
+                .and_then(|sp| sp.get("localhostProfile"))
+                .and_then(Value::as_str);
+            if let Some(reason) = validate_seccomp_profile_field(c_seccomp, c_localhost_profile) {
+                violations.push(format!("seccompProfile (container \"{cname}\" {reason})"));
             }
             if let Some(adds) = sc
                 .and_then(|s| s.get("capabilities"))
@@ -1385,6 +1515,12 @@ pub(crate) fn validate_pod_security_standards(
                         "unrestricted capabilities (container \"{cname}\" must set securityContext.capabilities.drop=[\"ALL\"])"
                     ));
                 }
+                let effective_seccomp = c_seccomp.or(pod_seccomp);
+                if !matches!(effective_seccomp, Some("RuntimeDefault" | "Localhost")) {
+                    violations.push(format!(
+                        "seccompProfile (pod or container \"{cname}\" must set seccompProfile.type to RuntimeDefault or Localhost)"
+                    ));
+                }
             }
         }
     }
@@ -1395,6 +1531,357 @@ pub(crate) fn validate_pod_security_standards(
             violations.join(", ")
         ));
     }
+    Ok(())
+}
+
+fn validate_seccomp_profile_field(
+    profile_type: Option<&str>,
+    localhost_profile: Option<&str>,
+) -> Option<String> {
+    match profile_type {
+        None | Some("RuntimeDefault") => None,
+        Some("Unconfined") => Some("seccompProfile.type=Unconfined is forbidden".to_string()),
+        Some("Localhost") => {
+            let trimmed = localhost_profile.map(str::trim).unwrap_or("");
+            if trimmed.is_empty()
+                || trimmed.starts_with('/')
+                || trimmed.contains("..")
+                || trimmed.contains('\0')
+            {
+                Some(
+                    "seccompProfile.type=Localhost requires a non-empty relative localhostProfile without '..'"
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+        Some(other) => Some(format!("seccompProfile.type={other} is not allowed")),
+    }
+}
+
+/// Enforces `kubernetes.io/enforce-mountable-secrets: "true"` on the Pod's ServiceAccount
+/// across volumes, projected secret sources, imagePullSecrets, and env/envFrom secret references
+/// in containers, initContainers, and ephemeralContainers (CVE-2024-3177, CVE-2023-2728).
+pub(crate) fn validate_mountable_secrets(
+    store: &Store,
+    ns: &str,
+    pod: &Value,
+) -> Result<(), String> {
+    let Some(spec) = pod.get("spec") else {
+        return Ok(());
+    };
+    let sa_name = spec
+        .get("serviceAccountName")
+        .or_else(|| spec.get("serviceAccount"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let sa_key = format!("k8s/v1/serviceaccounts/{ns}/{sa_name}");
+    let Some(sa_entry) = store.get(sa_key.as_bytes()) else {
+        return Ok(());
+    };
+    let Ok(sa_obj) = serde_json::from_slice::<Value>(&sa_entry.value) else {
+        return Ok(());
+    };
+    let enforce = sa_obj
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get("kubernetes.io/enforce-mountable-secrets"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !enforce {
+        return Ok(());
+    }
+
+    let allowed_secrets: std::collections::BTreeSet<String> = sa_obj
+        .get("secrets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    s.get("name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let allowed_pull_secrets: std::collections::BTreeSet<String> = sa_obj
+        .get("imagePullSecrets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    s.get("name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut referenced: Vec<String> = Vec::new();
+    if let Some(volumes) = spec.get("volumes").and_then(Value::as_array) {
+        for v in volumes {
+            if let Some(name) = v
+                .get("secret")
+                .and_then(|s| s.get("secretName"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                referenced.push(name.to_string());
+            }
+            if let Some(sources) = v
+                .get("projected")
+                .and_then(|p| p.get("sources"))
+                .and_then(Value::as_array)
+            {
+                for src in sources {
+                    if let Some(name) = src
+                        .get("secret")
+                        .and_then(|s| s.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        referenced.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for field in ["containers", "initContainers", "ephemeralContainers"] {
+        let Some(containers) = spec.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        for c in containers {
+            if let Some(envs) = c.get("env").and_then(Value::as_array) {
+                for env in envs {
+                    if let Some(name) = env
+                        .get("valueFrom")
+                        .and_then(|vf| vf.get("secretKeyRef"))
+                        .and_then(|sr| sr.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        referenced.push(name.to_string());
+                    }
+                }
+            }
+            if let Some(env_froms) = c.get("envFrom").and_then(Value::as_array) {
+                for ef in env_froms {
+                    if let Some(name) = ef
+                        .get("secretRef")
+                        .and_then(|sr| sr.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        referenced.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for secret_name in referenced {
+        if !allowed_secrets.contains(&secret_name) {
+            return Err(format!(
+                "secret \"{secret_name}\" is not mountable by ServiceAccount \"{ns}/{sa_name}\" (kubernetes.io/enforce-mountable-secrets=true)"
+            ));
+        }
+    }
+    if let Some(pull_secrets) = spec.get("imagePullSecrets").and_then(Value::as_array) {
+        for ps in pull_secrets {
+            if let Some(name) = ps
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && !allowed_pull_secrets.contains(name)
+                && !allowed_secrets.contains(name)
+            {
+                return Err(format!(
+                    "imagePullSecret \"{name}\" is not permitted by ServiceAccount \"{ns}/{sa_name}\" (kubernetes.io/enforce-mountable-secrets=true)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_disallowed_endpoint_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_multicast()
+                })
+        }
+    }
+}
+
+/// Validates Kubernetes security invariants on resource creation and updates:
+/// - Rejects deprecated `gitRepo` volumes (CVE-2024-10220, CVE-2025-1767)
+/// - Rejects `metadata.ownerReferences` on Node objects (CVE-2025-5187)
+/// - Rejects crafted `metadata.ownerReferences` containing path traversal or control chars (CVE-2026-126533)
+/// - Rejects loopback, link-local, unspecified, and multicast IPs in Endpoints/EndpointSlices (CVE-2021-25737, CVE-2021-25740)
+/// - Validates and restricts `Service.spec.externalIPs` by default (CVE-2020-8554)
+pub(crate) fn validate_k8s_security_invariants(
+    group: &str,
+    plural: &str,
+    obj: &Value,
+) -> Result<(), (u16, String)> {
+    if let Some(refs) = obj
+        .get("metadata")
+        .and_then(|m| m.get("ownerReferences"))
+        .and_then(Value::as_array)
+    {
+        if group == "v1" && plural == "nodes" && !refs.is_empty() {
+            return Err((
+                422,
+                "Node objects must not specify metadata.ownerReferences".to_string(),
+            ));
+        }
+        for r in refs {
+            if let Some(name) = r.get("name").and_then(Value::as_str)
+                && (name.contains('/')
+                    || name.contains("\\")
+                    || name.contains("..")
+                    || name.chars().any(char::is_control))
+            {
+                return Err((422, format!("invalid ownerReference name \"{name}\"")));
+            }
+            if let Some(av) = r.get("apiVersion").and_then(Value::as_str)
+                && (av.contains("..") || av.contains('\\') || av.chars().any(char::is_control))
+            {
+                return Err((422, format!("invalid ownerReference apiVersion \"{av}\"")));
+            }
+        }
+    }
+
+    match (group, plural) {
+        ("v1", "pods") => {
+            if let Some(volumes) = obj
+                .get("spec")
+                .and_then(|s| s.get("volumes"))
+                .and_then(Value::as_array)
+            {
+                for v in volumes {
+                    if v.get("gitRepo").is_some() {
+                        let vname = v.get("name").and_then(Value::as_str).unwrap_or("volume");
+                        return Err((
+                            422,
+                            format!(
+                                "spec.volumes[{vname}].gitRepo is forbidden; use an initContainer with an emptyDir volume instead"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        ("v1", "endpoints") => {
+            if let Some(subsets) = obj.get("subsets").and_then(Value::as_array) {
+                for subset in subsets {
+                    for field in ["addresses", "notReadyAddresses"] {
+                        if let Some(addrs) = subset.get(field).and_then(Value::as_array) {
+                            for addr in addrs {
+                                if let Some(ip_str) = addr.get("ip").and_then(Value::as_str)
+                                    && let Ok(ip) = ip_str.parse::<std::net::IpAddr>()
+                                    && is_disallowed_endpoint_ip(ip)
+                                {
+                                    return Err((
+                                        422,
+                                        format!(
+                                            "endpoints {field} IP \"{ip_str}\" is forbidden (loopback, link-local, unspecified, and multicast addresses are not allowed)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ("discovery.k8s.io/v1", "endpointslices") => {
+            let addr_type = obj
+                .get("addressType")
+                .and_then(Value::as_str)
+                .unwrap_or("IPv4");
+            if matches!(addr_type, "IPv4" | "IPv6")
+                && let Some(endpoints) = obj.get("endpoints").and_then(Value::as_array)
+            {
+                for ep in endpoints {
+                    if let Some(addrs) = ep.get("addresses").and_then(Value::as_array) {
+                        for addr in addrs {
+                            if let Some(ip_str) = addr.as_str() {
+                                let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+                                    return Err((
+                                        422,
+                                        format!("invalid EndpointSlice address \"{ip_str}\""),
+                                    ));
+                                };
+                                if is_disallowed_endpoint_ip(ip) {
+                                    return Err((
+                                        422,
+                                        format!(
+                                            "EndpointSlice address \"{ip_str}\" is forbidden (loopback, link-local, unspecified, and multicast addresses are not allowed)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ("v1", "services") => {
+            if let Some(ext_ips) = obj
+                .get("spec")
+                .and_then(|s| s.get("externalIPs"))
+                .and_then(Value::as_array)
+                && !ext_ips.is_empty()
+            {
+                let allow_ext = std::env::var("TACHYK_ALLOW_EXTERNAL_IPS")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                if !allow_ext {
+                    return Err((
+                        403,
+                        "spec.externalIPs is denied by default to prevent traffic interception (set TACHYK_ALLOW_EXTERNAL_IPS=1 only when explicitly required)"
+                            .to_string(),
+                    ));
+                }
+                for entry in ext_ips {
+                    let Some(ip_str) = entry.as_str() else {
+                        return Err((
+                            422,
+                            "spec.externalIPs entries must be IP strings".to_string(),
+                        ));
+                    };
+                    let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+                        return Err((422, format!("invalid spec.externalIPs entry \"{ip_str}\"")));
+                    };
+                    if is_disallowed_endpoint_ip(ip) {
+                        return Err((
+                            422,
+                            format!(
+                                "spec.externalIPs \"{ip_str}\" is forbidden (loopback, link-local, unspecified, and multicast addresses are not allowed)"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
     Ok(())
 }
 
@@ -2068,6 +2555,105 @@ mod tests {
         assert!(
             err.contains("requests.example.com/dongle"),
             "expected extended resource quota error"
+        );
+    }
+}
+
+#[cfg(test)]
+mod psa_defaults_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn apply_pod_security_defaults_sets_seccomp_and_userns() {
+        let mut pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "demo" },
+            "spec": { "containers": [{ "name": "app", "image": "busybox" }] }
+        });
+        let exempt: Vec<String> = DEFAULT_PSA_EXEMPT_NAMESPACES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        apply_pod_security_defaults(&mut pod, "default", true, true, &exempt);
+        assert_eq!(
+            pod["spec"]["securityContext"]["seccompProfile"]["type"],
+            "RuntimeDefault"
+        );
+        assert_eq!(pod["spec"]["hostUsers"], Value::Bool(false));
+    }
+
+    #[test]
+    fn apply_pod_security_defaults_respects_exempt_ns_and_explicit_seccomp() {
+        let mut pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "sys" },
+            "spec": {
+                "securityContext": { "seccompProfile": { "type": "Localhost", "localhostProfile": "custom.json" } },
+                "containers": [{ "name": "app", "image": "busybox" }]
+            }
+        });
+        let exempt: Vec<String> = DEFAULT_PSA_EXEMPT_NAMESPACES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        apply_pod_security_defaults(&mut pod, "kube-system", true, true, &exempt);
+        assert_eq!(
+            pod["spec"]["securityContext"]["seccompProfile"]["type"],
+            "Localhost"
+        );
+        assert!(pod["spec"].get("hostUsers").is_none());
+    }
+
+    #[test]
+    fn cluster_default_restricted_enforced_and_system_ns_exempt() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let plain_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "plain" },
+            "spec": { "containers": [{ "name": "app", "image": "busybox" }] }
+        });
+        let exempt: Vec<String> = DEFAULT_PSA_EXEMPT_NAMESPACES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = validate_pod_security_standards(
+            &store,
+            "default",
+            &plain_pod,
+            false,
+            PodSecurityLevel::Restricted,
+            &exempt,
+        )
+        .unwrap_err();
+        assert!(err.contains("restricted:latest"), "got: {err}");
+
+        // System namespaces are exempted by default.
+        assert!(
+            validate_pod_security_standards(
+                &store,
+                "kube-system",
+                &plain_pod,
+                false,
+                PodSecurityLevel::Restricted,
+                &exempt,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_pod_security_standards(
+                &store,
+                "tachyk-system",
+                &plain_pod,
+                false,
+                PodSecurityLevel::Restricted,
+                &exempt,
+            )
+            .is_ok()
         );
     }
 }

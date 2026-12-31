@@ -7,7 +7,8 @@
     { "flag": "--tls-ca", "doc": "Cluster CA PEM file for client mTLS connections." },
     { "flag": "--tls-cert", "doc": "Certificate PEM file for mTLS (server cert on `serve`, client cert on client commands)." },
     { "flag": "--tls-key", "doc": "Private key PEM file for mTLS (server key on `serve`, client key on client commands)." },
-    { "flag": "--tls-server-name", "doc": "TLS SNI server name (default: localhost)." }
+    { "flag": "--tls-server-name", "doc": "TLS SNI server name (default: localhost)." },
+    { "flag": "--secret-memory", "doc": "Storage for long-lived key material: auto, memfd-secret, or mmap (default: auto). `auto` keeps keys in `memfd_secret(2)` pages removed from the kernel direct map when the kernel supports it, and falls back to `mlock`ed anonymous memory excluded from core dumps otherwise." }
   ],
   "commands": [
     {
@@ -23,15 +24,40 @@
         { "flag": "--landlock", "doc": "Enable Linux Landlock LSM self-sandboxing + PR_SET_NO_NEW_PRIVS after startup." },
         { "flag": "--seccomp", "doc": "Enable Linux Seccomp-BPF syscall filtering (default-allow / deny dangerous syscalls)." },
         { "flag": "--no-dumpable", "doc": "Mark the server process non-dumpable (PR_SET_DUMPABLE=0) to block ptrace and core dumps." },
-        { "flag": "--disable-io-uring", "doc": "Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing)." },
+        { "flag": "--strict-kernel", "doc": "Refuse to start if required Linux kernel security features (cgroups v2, seccomp, Landlock, openat2, KSPP sysctls) are missing." },
+        { "flag": "--apply-kernel-sysctls", "doc": "Apply KSPP and Kubernetes-compatible kernel hardening sysctls at startup (requires CAP_SYS_ADMIN)." },
+        { "flag": "--host-firewall", "doc": "Install the nftables default-deny inbound host firewall (requires CAP_NET_ADMIN and nft). 6443 stays open; the native API (7443), Raft (7500-7599), and WireGuard (51820/51821) ports accept only cluster peers from Raft membership and the WireGuard mesh registry." },
+        { "flag": "--host-firewall-ssh-ports", "doc": "Comma-separated SSH TCP ports allowed by --host-firewall, or \"off\" to block SSH (default 22)." },
+        { "flag": "--host-firewall-node-ports", "doc": "NodePort range allowed by --host-firewall as START-END, or \"off\" to block NodePorts (default 30000-32767)." },
+        { "flag": "--host-firewall-peers", "doc": "Additional cluster peer IP addresses allowed to reach peer-only ports through --host-firewall (comma-separated)." },
+        { "flag": "--enable-io-uring", "doc": "Opt in to the Linux io_uring WAL backend (default off for security; pwrite+fdatasync is used by default)." },
+        { "flag": "--disable-io-uring", "doc": "Legacy compatibility flag: io_uring WAL backend is now off by default." },
+        { "flag": "--ktls", "doc": "Linux kernel TLS (kTLS) offload mode for API, watch fan-out, and Raft mTLS: off | auto | on (always off in FIPS builds)." },
+        { "flag": "--raft-mtls", "doc": "Require mutual TLS on Raft peer connections (peers present --tls-cert/--tls-key, or --raft-mtls-client-cert/--raft-mtls-client-key, and verify peers against --tls-client-ca). Mutual TLS is also enabled automatically when these TLS options are set. Requires certificates whose SAN covers localhost and that allow both server and client authentication." },
+        { "flag": "--raft-mtls-client-cert", "doc": "Client certificate presented on outgoing Raft peer connections when --raft-mtls is set (defaults to --tls-cert)." },
+        { "flag": "--raft-mtls-client-key", "doc": "Private key for --raft-mtls-client-cert (defaults to --tls-key)." },
+        { "flag": "--insecure-raft-plaintext", "doc": "Allow plaintext (no TLS) Raft peer RPCs on a multi-member cluster. Insecure: peer traffic, including membership changes, is unauthenticated and unencrypted. Single-node servers without peers are unaffected." },
+        { "flag": "--io-uring-net", "doc": "Linux io_uring network receive with provided buffer rings (auto, on, or off). Default off: the dedicated-CPU A/B measurement did not show a receive-throughput gain." },
         { "flag": "--node-id", "doc": "Raft node ID (enables multi-node HA Raft mode when set with --raft-addr)." },
         { "flag": "--raft-addr", "doc": "TCP listen address for Raft peer-to-peer consensus RPCs (host:port)." },
         { "flag": "--peers", "doc": "Comma-separated Raft peers in id=host:port format (e.g. 1=127.0.0.1:7501,2=127.0.0.1:7502,3=127.0.0.1:7503)." },
+        { "flag": "--failure-domain", "doc": "Failure domain (zone, site, or rack) of this control-plane server, recorded in the Raft member metadata and as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service." },
         { "flag": "--tls-client-ca", "doc": "Client CA PEM file to verify mTLS client certificates." },
         { "flag": "--rbac", "doc": "Enable built-in in-memory RBAC enforcement (default admin + viewer roles)." },
-        { "flag": "--audit-log", "doc": "Path to non-blocking JSONL security audit log." },
+        { "flag": "--audit-log", "doc": "Path to non-blocking JSONL security audit log (defaults to <data-dir>/audit.jsonl unless --no-audit-log is set)." },
+        { "flag": "--no-audit-log", "doc": "Disable the default-on JSONL security audit log." },
+        { "flag": "--audit-log-max-size", "doc": "Maximum audit log file size in MiB before rotation." },
+        { "flag": "--audit-log-max-backups", "doc": "Maximum number of rotated audit log backup files to retain." },
+        { "flag": "--audit-log-max-age", "doc": "Maximum age in days for rotated audit log backup files." },
+        { "flag": "--audit-policy-level", "doc": "Security audit policy level (none, metadata, request, request-response)." },
+        { "flag": "--pod-security-default-level", "doc": "Cluster-wide default Pod Security Admission level (restricted, baseline, privileged)." },
+        { "flag": "--pod-security-exempt-namespaces", "doc": "Comma-separated namespaces exempted from cluster-wide default Pod Security Admission." },
+        { "flag": "--default-seccomp-runtime-default", "doc": "Automatically apply seccompProfile.type=RuntimeDefault when a pod specifies none." },
+        { "flag": "--default-user-namespaces", "doc": "Automatically set hostUsers=false on non-exempt pods when supported by the kernel (auto, always, never)." },
         { "flag": "--k8s-http", "doc": "Optional HTTP/1.1 + HTTP/2 Kubernetes API compatibility shim listen address (e.g. 127.0.0.1:6443)." },
         { "flag": "--k8s-token", "doc": "Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated)." },
+        { "flag": "--k8s-trust-proxy-headers", "doc": "Trust X-Remote-User and X-Remote-Group headers from an authenticating reverse proxy (requires --tls-cert, --tls-key, and --tls-client-ca)." },
+        { "flag": "--insecure-cleartext-http", "doc": "Allow serving --k8s-http over cleartext HTTP or without RBAC/authentication (isolated local development and tests only)." },
         { "flag": "--oidc-issuer-url", "doc": "OpenID Connect issuer URL for kubectl/API SSO JWT authentication (e.g. Entra ID, Okta, Keycloak, GitHub)." },
         { "flag": "--oidc-client-id", "doc": "Expected OpenID Connect client ID validated against the JWT aud claim." },
         { "flag": "--oidc-username-claim", "doc": "JWT claim mapped to the Kubernetes username (default: sub; commonly email)." },
@@ -56,6 +82,7 @@
         { "flag": "--wg-relay-addr", "doc": "UDP bind address for the optional control-plane WireGuard mesh relay fallback." },
         { "flag": "--encryption-provider-config", "doc": "Path to Kubernetes EncryptionConfiguration YAML/JSON for Secrets encryption at rest." },
         { "flag": "--secrets-encryption-key-file", "doc": "Path to a 256-bit local KEK file for envelope encryption of Kubernetes Secrets at rest." },
+        { "flag": "--insecure-plaintext-secrets", "doc": "Disable default at-rest encryption of Kubernetes Secrets (insecure; emits a warning and fails tachyk doctor)." },
         { "flag": "--s3-backup-endpoint", "doc": "Custom S3-compatible endpoint URL for scheduled cluster backups (AWS S3, R2, Hetzner, Scaleway, MinIO)." },
         { "flag": "--s3-backup-bucket", "doc": "S3 bucket name for scheduled cluster backups (enables background backup loop when set with --s3-backup-interval)." },
         { "flag": "--s3-backup-region", "doc": "S3 region name for scheduled cluster backups." },
@@ -63,7 +90,14 @@
         { "flag": "--s3-backup-interval", "doc": "Interval between scheduled S3 cluster backups (e.g. 15m, 1h, 6h, 24h)." },
         { "flag": "--s3-backup-retention", "doc": "Number of recent scheduled S3 backups to retain (0 disables automatic pruning)." },
         { "flag": "--s3-backup-encryption-key-file", "doc": "Path to a 256-bit encryption key file for client-side AEAD encryption of scheduled S3 backups." },
+        { "flag": "--s3-backup-keep-last", "doc": "Tiered retention for scheduled S3 backups: always keep the N newest backups (replaces --s3-backup-retention when any tiered flag is set)." },
+        { "flag": "--s3-backup-keep-hourly", "doc": "Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent UTC hours that have a backup." },
+        { "flag": "--s3-backup-keep-daily", "doc": "Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent UTC days that have a backup." },
+        { "flag": "--s3-backup-keep-weekly", "doc": "Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent ISO weeks (Monday 00:00 UTC) that have a backup." },
+        { "flag": "--s3-backup-object-lock-days", "doc": "Protect each scheduled S3 backup with Object Lock retention for this many days (requires a bucket created with Object Lock enabled)." },
+        { "flag": "--s3-backup-object-lock-mode", "doc": "Object Lock retention mode for scheduled S3 backups: GOVERNANCE or COMPLIANCE." },
         { "flag": "--s3-credentials-file", "doc": "Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups." },
+        { "flag": "--s3-backup-ca-file", "doc": "PEM bundle with additional CA certificates trusted for the scheduled S3 backup endpoint over HTTPS (for example a private CA)." },
         { "flag": "--multi-tenancy-isolation", "doc": "Enable cluster-wide strict multi-tenancy namespace isolation (blocks cross-namespace Service/DNS discovery and traffic by default and enforces baseline Pod Security Standards on tenant namespaces)." },
         { "flag": "--local-storage-path", "doc": "Root directory for built-in local-path CSI persistent volumes and snapshots." },
         { "flag": "--enable-local-csi", "doc": "Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default)." },
@@ -85,7 +119,13 @@
         { "flag": "--remediation-drain-grace-secs", "doc": "Graceful pod eviction timeout in seconds during automatic node drain." },
         { "flag": "--remediation-provider", "doc": "Cloud/provider hook for Stage 4 node replacement: none | webhook | hetzner | scaleway | fly | bare-metal-ipxe." },
         { "flag": "--remediation-webhook", "doc": "Optional HTTP webhook URL invoked for Stage 4 automatic node replacement." },
-        { "flag": "--remediation-dry-run", "doc": "Run automatic node remediation in dry-run mode (plan and audit only, no mutations)." }
+        { "flag": "--remediation-dry-run", "doc": "Run automatic node remediation in dry-run mode (plan and audit only, no mutations)." },
+        { "flag": "--cloud-provider", "doc": "Opt-in cloud provider integration (`none` or `openstack`; vendor-neutral default: `none`)." },
+        { "flag": "--openstack-clouds-file", "doc": "Path to OpenStack `clouds.yaml` for Nova/Keystone lifecycle integration." },
+        { "flag": "--openstack-cloud", "doc": "Cloud profile name inside OpenStack `clouds.yaml`." },
+        { "flag": "--openstack-region", "doc": "OpenStack region name override for Keystone service catalog discovery." },
+        { "flag": "--remediation-max-unhealthy", "doc": "Safety brake: pause all automatic remediation when this many nodes (count or percentage, e.g. 3 or 30%) are simultaneously NotReady or stale; percentage mode also pauses at 3 or more nodes and never on a single node failure." },
+        { "flag": "--remediation-probe-target", "doc": "Safety brake: host:port or http(s) URL the control plane must be able to reach before remediating nodes (detects a partitioned control plane)." }
       ]
     },
     {
@@ -104,6 +144,18 @@
       "flags": []
     },
     {
+      "name": "kubeconfig",
+      "doc": "Render or refresh an admin kubeconfig using the active CA trust bundle (old+new during phase 1).",
+      "flags": [
+        { "flag": "--ca-dir", "doc": "PKI directory containing ca.crt, admin.crt, and admin.key (default: <data-dir>/pki)." },
+        { "flag": "--cell", "doc": "Refresh and print the standalone kubeconfig for a named Cell." },
+        { "flag": "--server", "doc": "Kubernetes API server URL to embed in the kubeconfig." },
+        { "flag": "--context", "doc": "Context and cluster name (default: tachyk)." },
+        { "flag": "--out", "doc": "Write the kubeconfig to a file instead of stdout." },
+        { "flag": "--merge", "doc": "Merge/update the context in-place inside --out instead of overwriting the whole file." }
+      ]
+    },
+    {
       "name": "spiffe",
       "doc": "Inspect SPIFFE workload identities and export the cluster SPIFFE trust bundle.",
       "flags": []
@@ -116,6 +168,11 @@
     {
       "name": "cell",
       "doc": "Manage isolated virtual Kubernetes sub-clusters (Cells) with auto-sleep and instant snapshot/clone.",
+      "flags": []
+    },
+    {
+      "name": "platform",
+      "doc": "Generate, validate, diff, and upgrade version-pinned GitOps platform repositories (Argo CD or Flux).",
       "flags": []
     },
     {
@@ -226,6 +283,8 @@
         { "flag": "--overlay-interface", "doc": "Underlay parent interface for the VXLAN overlay." },
         { "flag": "--overlay-port", "doc": "Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820)." },
         { "flag": "--overlay-wg-key-file", "doc": "File holding the local WireGuard private key (required for --overlay-mode wireguard)." },
+        { "flag": "--pod-mtu", "doc": "Pod interface MTU for pod eth0, veth pairs, and the pod bridge (default: uplink MTU minus the overlay encapsulation overhead)." },
+        { "flag": "--overlay-mtu", "doc": "MTU of the VXLAN or WireGuard overlay device (default: uplink MTU minus the encapsulation overhead)." },
         { "flag": "--wg-auto-mesh", "doc": "Enable optional automatic WireGuard key exchange and peer discovery (off by default)." },
         { "flag": "--wg-relay", "doc": "Advertise NAT-behind status and allow control-plane UDP relay fallback for WireGuard mesh traffic." },
         { "flag": "--wg-relay-addr", "doc": "Optional control-plane UDP relay endpoint (host:port) for NAT fallback." },
@@ -244,7 +303,11 @@
         { "flag": "--npd-disk-pressure-pct", "doc": "Disk usage percentage threshold triggering DiskPressure (0..=100)." },
         { "flag": "--npd-memory-pressure-pct", "doc": "Memory usage percentage threshold triggering MemoryPressure (0..=100)." },
         { "flag": "--npd-pid-pressure-pct", "doc": "PID usage percentage threshold triggering PIDPressure (0..=100)." },
-        { "flag": "--npd-oom-burst-threshold", "doc": "Number of OOM kills within the sliding window triggering FrequentOOM." }
+        { "flag": "--npd-oom-burst-threshold", "doc": "Number of OOM kills within the sliding window triggering FrequentOOM." },
+        { "flag": "--cloud-provider", "doc": "Opt-in cloud provider metadata discovery (`none` or `openstack`; default: `none`)." },
+        { "flag": "--failure-domain", "doc": "Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN; never queried from a cloud metadata service." },
+        { "flag": "--strict-kernel", "doc": "Refuse to start if required Linux kernel security features are missing." },
+        { "flag": "--apply-kernel-sysctls", "doc": "Apply KSPP and Kubernetes-compatible kernel hardening sysctls at startup (requires CAP_SYS_ADMIN)." }
       ]
     },
     {
@@ -273,7 +336,9 @@
         { "flag": "--proxy-service", "doc": "Optional target service (<ns>/<name>) to route proxy traffic to." },
         { "flag": "--sockmap", "doc": "Enable opt-in eBPF SOCKMAP / SK_MSG socket redirection with splice(2) fallback." },
         { "flag": "--ebpf-lb", "doc": "Enable eBPF Service load balancing (cgroup/connect4, connect6, sockops) with automatic netlink nf_tables fallback." },
-        { "flag": "--ebpf-policy", "doc": "Enable eBPF NetworkPolicy enforcement on TCX/TC or cgroup hooks with automatic fallback." }
+        { "flag": "--ebpf-policy", "doc": "Enable eBPF NetworkPolicy enforcement on TCX/TC or cgroup hooks with automatic fallback." },
+        { "flag": "--xdp-nodeport", "doc": "Enable XDP NodePort and ClusterIP ingress fast path on the node uplink interface with automatic native/generic detection and proxy fallback." },
+        { "flag": "--xdp-iface", "doc": "Optional uplink network interface name for XDP NodePort attachment (auto-detects default route when omitted)." }
       ]
     },
     {
@@ -306,6 +371,8 @@
         { "flag": "--overlay-interface", "doc": "Underlay parent interface for the VXLAN overlay." },
         { "flag": "--overlay-port", "doc": "Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820)." },
         { "flag": "--overlay-wg-key-file", "doc": "File holding the local WireGuard private key (required for --overlay-mode wireguard)." },
+        { "flag": "--pod-mtu", "doc": "Pod interface MTU for pod eth0, veth pairs, and the pod bridge (default: uplink MTU minus the overlay encapsulation overhead)." },
+        { "flag": "--overlay-mtu", "doc": "MTU of the VXLAN or WireGuard overlay device (default: uplink MTU minus the encapsulation overhead)." },
         { "flag": "--wg-auto-mesh", "doc": "Enable optional automatic WireGuard key exchange and peer discovery (off by default)." },
         { "flag": "--wg-relay", "doc": "Advertise NAT-behind status and allow control-plane UDP relay fallback for WireGuard mesh traffic." },
         { "flag": "--wg-relay-addr", "doc": "Optional control-plane UDP relay endpoint (host:port) for NAT fallback." },
@@ -325,9 +392,13 @@
         { "flag": "--npd-memory-pressure-pct", "doc": "Memory usage percentage threshold triggering MemoryPressure (0..=100)." },
         { "flag": "--npd-pid-pressure-pct", "doc": "PID usage percentage threshold triggering PIDPressure (0..=100)." },
         { "flag": "--npd-oom-burst-threshold", "doc": "Number of OOM kills within the sliding window triggering FrequentOOM." },
+        { "flag": "--cloud-provider", "doc": "Opt-in cloud provider metadata discovery (`none` or `openstack`; default: `none`)." },
         { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the join RPC to." },
         { "flag": "--node-id", "doc": "Unique numeric Raft node ID for the joining node." },
-        { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." }
+        { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." },
+        { "flag": "--raft-mtls", "doc": "Send the Raft join RPC over mutual TLS using --tls-ca, --tls-cert, and --tls-key." },
+        { "flag": "--ktls", "doc": "Linux kernel TLS mode for the Raft join RPC when --raft-mtls is set: off | auto | on." },
+        { "flag": "--failure-domain", "doc": "Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone and, for Raft voters, in the Raft member metadata. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service." }
       ]
     },
     {
@@ -335,7 +406,9 @@
       "doc": "Dynamically remove a voting node from a Raft cluster.",
       "flags": [
         { "flag": "--node-id", "doc": "Numeric Raft node ID to remove from the cluster." },
-        { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the leave RPC to." }
+        { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the leave RPC to." },
+        { "flag": "--raft-mtls", "doc": "Send the Raft leave RPC over mutual TLS using --tls-ca, --tls-cert, and --tls-key." },
+        { "flag": "--ktls", "doc": "Linux kernel TLS mode for the Raft leave RPC when --raft-mtls is set: off | auto | on." }
       ]
     },
     {
@@ -349,8 +422,18 @@
       "flags": []
     },
     {
+      "name": "maintenance",
+      "doc": "Maintenance windows and opt-in automatic upgrades (set, status, run-now, controller).",
+      "flags": []
+    },
+    {
       "name": "upgrade",
       "doc": "Zero-downtime rolling control-plane and worker upgrades (preflight, plan, apply, status, rollback).",
+      "flags": []
+    },
+    {
+      "name": "verify",
+      "doc": "Verify release artifacts (SHA-256 checksums, Sigstore/Cosign bundles, and SLSA provenance).",
       "flags": []
     },
     {
@@ -367,7 +450,9 @@
     {
       "name": "status",
       "doc": "Show store, WAL, snapshot, and recovery status.",
-      "flags": []
+      "flags": [
+        { "flag": "--format", "doc": "Output format: text | json. JSON adds named conditions (RaftQuorum, VotersSpreadAcrossFailureDomains, NodesReady, CertificatesValid)." }
+      ]
     },
     {
       "name": "snapshot",
@@ -394,6 +479,7 @@
         { "flag": "--s3-region", "doc": "S3 region name." },
         { "flag": "--s3-credentials-file", "doc": "Optional path to an S3 credentials file." },
         { "flag": "--s3-path-style", "doc": "Force S3 path-style addressing." },
+        { "flag": "--s3-ca-file", "doc": "PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA)." },
         { "flag": "--json", "doc": "Output machine-readable JSON summary." }
       ]
     },
@@ -444,9 +530,12 @@
       "name": "doctor",
       "doc": "Run host and cluster preflight and health diagnostics with remediation hints.",
       "flags": [
-        { "flag": "--format", "doc": "Output format: text | json." },
+        { "flag": "--format", "doc": "Output format: text | json (profiles also accept sarif)." },
         { "flag": "--api", "doc": "Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443)." },
         { "flag": "--strict", "doc": "Exit non-zero on warnings as well as failures." },
+        { "flag": "--security", "doc": "Check the running cluster against tachyk secure-default rules with severity ratings." },
+        { "flag": "--profile", "doc": "Run a named diagnostic profile instead of the default checks (available: hardening)." },
+        { "flag": "--fail-on", "doc": "With --profile: when to exit non-zero: fail (default), warn, or none." },
         { "flag": "--baseline", "doc": "Capture a JSON cluster health baseline snapshot and write it atomically to this path." },
         { "flag": "--compare", "doc": "Compare the live cluster against a baseline snapshot written by --baseline." },
         { "flag": "--allowlist", "doc": "With --compare: file with one regular expression per line matching finding IDs of known pre-existing failures." },

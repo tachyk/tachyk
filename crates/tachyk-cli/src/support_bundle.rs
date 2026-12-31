@@ -282,11 +282,13 @@ async fn build_bundle(opts: &SupportBundleOptions) -> Result<(Vec<u8>, Manifest)
     let doctor_opts = DoctorOptions {
         format: "json".to_string(),
         data_dir: opts.data_dir.clone(),
+        addr: None,
         api: opts.api.clone(),
         strict: false,
         tls_ca: opts.tls_ca.clone(),
         tls_cert: opts.tls_cert.clone(),
         tls_key: opts.tls_key.clone(),
+        tls_server_name: None,
     };
     let report = run_checks(&doctor_opts).await;
     let report_value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
@@ -449,10 +451,22 @@ pub async fn run_support_bundle(
         fs::create_dir_all(parent)?;
     }
     let tmp = output.with_extension("tar.gz.tmp");
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
     {
-        let mut f = fs::File::create(&tmp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    {
+        let mut f = opts.open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     }
     fs::rename(&tmp, &output)?;
     println!(

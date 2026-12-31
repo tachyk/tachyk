@@ -1,5 +1,7 @@
 # Service Discovery, DNS, Policy, Gateway API & eBPF Dataplane (`tachyk-net`)
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 ## 1. Overview & Target Metrics
 
 `tachyk-net` provides event-driven service discovery, an in-memory RFC 1035 UDP DNS server, an L4 TCP proxy, an eBPF `SOCKMAP`/`SK_MSG` zero-copy dataplane with userspace fallback, a Kubernetes `NetworkPolicy` rule engine, a Gateway API weighted HTTP router, and CNI/IPAM pod network plumbing.
@@ -94,13 +96,44 @@ When `--cni=external` is set on a node:
 
 ```bash
 # Control plane
-tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --scheduler --cni=external
+tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt --scheduler --cni=external
 
 # Worker node (uses /etc/cni/net.d and /opt/cni/bin by default)
 tachyk join --url 10.0.0.10:7443 --cni=external \
   --cni-conf-dir /etc/cni/net.d \
   --cni-bin-dir /opt/cni/bin
 ```
+
+### Pod and Overlay MTU
+
+On startup, `tachyk agent` and `tachyk join` with the built-in CNI determine the uplink MTU:
+
+1. The interface set with `--overlay-interface`, if any.
+2. Otherwise, the route toward the control plane or the interface holding the node address, falling back to the default route.
+3. Once overlay peers are discovered, the routes toward those peers. If peers are reached through uplinks with different MTUs, the smallest resulting MTU is used.
+
+The encapsulation overhead is subtracted from that MTU:
+
+| Overlay | IPv4 underlay | IPv6 underlay |
+| --- | ---: | ---: |
+| VXLAN | 50 | 70 |
+| WireGuard | 60 | 80 |
+| none | 0 | 0 |
+
+These overheads follow the Linux kernel: [VXLAN](https://github.com/torvalds/linux/blob/master/include/net/vxlan.h) accounts for the outer IP header, UDP, VXLAN, and the inner Ethernet header, and the [WireGuard driver](https://github.com/torvalds/linux/blob/master/drivers/net/wireguard/device.c) accounts for 32 bytes of WireGuard data header and authentication tag plus UDP and IP headers. The WireGuard driver reserves space for IPv6 by default; tachyk uses the size of the underlay address family actually used.
+
+The result is applied to pod `eth0`, both ends of each pod veth pair, `tachyk-br0`, and `tachyk-vxlan0` or `tachyk-wg0`, including existing pods when the agent restarts. If no uplink can be detected, tachyk assumes 1500 bytes. The agent writes the decision to its log with the prefix `mtu:`.
+
+Overrides, available on `tachyk agent` and `tachyk join`:
+
+- `--pod-mtu <bytes>` (`TACHYK_POD_MTU`): sets the MTU of pod interfaces, veth pairs, and the pod bridge.
+- `--overlay-mtu <bytes>` (`TACHYK_OVERLAY_MTU`): sets the MTU of the overlay device. Unless `--pod-mtu` is also set, the pod MTU uses the same value.
+
+Both values must be between 68 and 65535. If an override is too large for the uplink, the agent logs a warning and `tachyk doctor` reports a warning for `network.pod_mtu`. External CNI plugins manage their own MTU.
+
+Measured on a live three-node OpenStack cluster with a 1442-byte uplink: tachyk selected 1392 bytes for VXLAN and 1382 bytes for WireGuard. In each mode, all six pod-to-pod paths passed full-size DF pings and 16 MiB transfers without fragmentation (see [OpenStack MTU verification](openstack.md#6-mtu)).
+
+Terraform and OpenTofu: the [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) root module, provider modules, and cloud-init worker join module accept the optional variables `pod_mtu` and `overlay_mtu`. Both default to `null`, which keeps automatic detection.
 
 ## 8. Optional Node-to-Node WireGuard Auto-Mesh (`wg_mesh.rs`)
 
@@ -114,7 +147,7 @@ WireGuard auto-mesh builds on the existing WireGuard pod-CIDR overlay (`--overla
 
 ```bash
 # Control plane with WireGuard auto-mesh and optional NAT relay fallback
-tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --scheduler \
+tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt --scheduler \
   --wg-auto-mesh --wg-relay --wg-relay-addr 0.0.0.0:51821
 
 # Worker node joining with automatic local X25519 key generation and peer discovery
@@ -136,3 +169,26 @@ tachyk join --url 10.0.0.10:7443 --wg-auto-mesh --wg-relay --wg-relay-addr 203.0
 - `tachyk net --addr <uds|tcp> --dns-bind <ip:port> [--proxy-bind <ip:port>] [--proxy-service <ns/name>] [--sockmap] [--ebpf-lb] [--ebpf-policy]`
 - `tachyk bench-net --addr <uds|tcp> --dns-addr <ip:port> --proxy-addr <ip:port> ...`
 - Verified by unit, E2E, CNI 1.0.0 conformance, WireGuard auto-mesh, and NetworkPolicy conformance tests in `crates/tachyk-net/src/`, `crates/tachyk-net/tests/net_e2e.rs`, `crates/tachyk-net/tests/cni_conformance.rs`, `crates/tachyk-net/tests/wg_mesh_e2e.rs`, `crates/tachyk-compat/tests/wg_mesh_http.rs`, and `crates/tachyk-net/tests/network_policy_conformance.rs`.
+
+## XDP NodePort & ClusterIP Fast Path (`xdp_nodeport.rs`)
+
+Opt-in with `tachyk net --xdp-nodeport [--xdp-iface <iface>]` (defaults to the default-route uplink interface from `/proc/net/route`).
+
+- **Pure-Rust eBPF dataplane:** `XdpNodePortFastPath` compiles and loads a verifier-safe `BPF_PROG_TYPE_XDP` ingress DNAT program paired with a `BPF_PROG_TYPE_SCHED_CLS` (`BPF_TCX_EGRESS`) reverse-NAT program via direct `bpf(2)` syscalls and `BPF_LINK_CREATE` (automatic kernel detachment on process exit).
+- **Mode detection and fallback:** Probes native driver XDP (`XDP_FLAGS_DRV_MODE`) first, then generic SKB XDP (`XDP_FLAGS_SKB_MODE`), and falls back transparently to the existing `ServiceProxyReconciler` path (`ebpf_lb` / netlink `nf_tables` / `iptables`) when privileges, kernel support, or the uplink interface are unavailable.
+- **Kernel requirements:** Linux >= 5.9 for `BPF_LINK_CREATE` (`BPF_XDP`) and Linux >= 6.6 for `BPF_TCX_EGRESS` (see Linux kernel `Documentation/networking/xdp` and `include/uapi/linux/bpf.h`), plus `CAP_BPF` and `CAP_NET_ADMIN`.
+- **Service semantics:** Populates `xdp_svc_map` (exact IPv4 ClusterIP/VIP + wildcard `dst_ip=0` NodePort for TCP/UDP) and `xdp_backend_map` with ready endpoints only (pruning unhealthy/deleted endpoints atomically), honors `sessionAffinity: ClientIP` via deterministic source-IP hashing, updates IPv4/TCP/UDP checksums incrementally per RFC 1624, and tracks per-CPU counters exported at `/metrics` (`tachyk_xdp_nodeport_syncs_total`, `tachyk_xdp_nodeport_services_active`, `tachyk_xdp_nodeport_backends_active`, `tachyk_xdp_nodeport_packets_total`, `tachyk_xdp_nodeport_bytes_dnat_total`).
+- **Scope:** Handles untagged IPv4 TCP/UDP non-fragmented packets arriving on the node uplink; IPv6, VLAN-tagged, fragmented, and non-TCP/UDP frames pass untouched (`XDP_PASS`) to the existing kernel/proxy path.
+- **Measured A/B benchmark (2026-12-29, two dedicated-CPU Hetzner `ccx23` servers, AMD EPYC-Milan, Linux 6.8.0-163-generic, `virtio_net` Native XDP, 4 client threads, 40,000 UDP + 40,000 TCP ops, 0% packet loss):**
+  - `iptables` NodePort NAT: UDP 16,768 pps (p50 225.2 µs / p99 342.4 µs), TCP 17,737 rps (p50 218.2 µs / p99 330.1 µs).
+  - `nf_tables` NodePort NAT: UDP 18,832 pps (p50 206.2 µs / p99 306.0 µs), TCP 19,929 rps (p50 194.2 µs / p99 274.2 µs).
+  - Native XDP + TCX rev-NAT: UDP 17,726 pps (p50 217.5 µs / p99 298.2 µs), TCP 18,179 rps (p50 211.3 µs / p99 314.8 µs); 80,020 packets DNATed and 80,012 packets rev-NATed in kernel.
+  - Result: Native XDP beat `iptables` in this test (+5.7% UDP pps, +2.5% TCP rps, UDP p99 298.2 µs vs 342.4 µs) but `nf_tables` had higher throughput than Native XDP (UDP 18,832 vs 17,726 pps, TCP 19,929 vs 18,179 rps). UDP p99 was slightly lower on Native XDP (298.2 µs vs 306.0 µs); TCP p99 was lower on `nf_tables` (274.2 µs vs 314.8 µs). The XDP path is opt-in and is not a replacement for the default `nf_tables` service proxy on this workload.
+  - Scope notes: `ClientIP` session affinity is a deterministic hash of the client IPv4 address over the current ready-backend set (it stays sticky while that set is unchanged; it is not a timed affinity table). Only ready endpoints are programmed. Untagged IPv4 TCP/UDP only.
+- **Separate XDP DNAT and PASS microbenchmark (2026-12-29, one dedicated-CPU `ccx23`, Linux 6.8.0-163-generic):** Each iteration submitted a fresh packet in a separate `BPF_PROG_TEST_RUN` call. The median over five runs was 572.49 ns/packet for IPv4 TCP ClusterIP DNAT and 184.30 ns/packet for passing an unmatched packet. These kernel-reported durations exclude syscall overhead, NIC processing, and TCX reverse NAT; they are not end-to-end network throughput.
+
+## Host firewall
+
+`tachyk serve --host-firewall` installs an optional default-deny inbound firewall. TCP 6443 remains open; the native API on 7443, Raft, and WireGuard accept only cluster peers, and SSH and NodePorts are configurable. Before enabling it, check the ports used by the overlay and DNS setup: VXLAN (UDP 4789) and DNS requests from other hosts are dropped by this firewall. See [Host Firewall](kernel-security.md#host-firewall).
+
+The node agent configures builtin per-pod network namespaces with rtnetlink. It reconciles `tachyk-br0`, forwarding sysctls, and the node firewall rules once, and repeats that reconciliation only when the pod CIDR or MTU changes or the bridge disappears. Each pod still receives its own network namespace, veth pair, and the same forwarding, DNS, and masquerade rules.

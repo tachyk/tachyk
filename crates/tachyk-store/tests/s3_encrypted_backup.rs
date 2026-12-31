@@ -293,6 +293,7 @@ async fn s3_encrypted_backup_list_prune_and_byte_for_byte_restore() {
         region: "eu-central-1".into(),
         force_path_style: Some(true),
         timeout: Duration::from_secs(10),
+        ..S3ClientConfig::default()
     };
     let s3 = S3Client::new(s3_cfg, creds).unwrap();
 
@@ -339,6 +340,7 @@ async fn s3_encrypted_backup_list_prune_and_byte_for_byte_restore() {
         encryption_key: Some(loaded_key.clone()),
         cipher: BackupCipher::Aes256Gcm,
         extra_paths: Vec::new(),
+        object_lock: None,
     };
 
     // Upload 3 encrypted backups to S3.
@@ -511,6 +513,7 @@ async fn s3_encrypted_backup_rejects_wrong_key_missing_key_and_tampered_cipherte
             region: "us-east-1".into(),
             force_path_style: Some(true),
             timeout: Duration::from_secs(10),
+            ..S3ClientConfig::default()
         },
         creds,
     )
@@ -533,6 +536,7 @@ async fn s3_encrypted_backup_rejects_wrong_key_missing_key_and_tampered_cipherte
         encryption_key: Some(good_key.clone()),
         cipher: BackupCipher::ChaCha20Poly1305,
         extra_paths: Vec::new(),
+        object_lock: None,
     };
     create_backup_with_store(Some(&store), src_dir.path(), &target, &opts, Some(&s3))
         .await
@@ -590,6 +594,7 @@ async fn scheduled_backup_controller_updates_prometheus_metrics_and_enforces_ret
             region: "auto".into(),
             force_path_style: Some(true),
             timeout: Duration::from_secs(10),
+            ..S3ClientConfig::default()
         },
         bucket: "r2-dr".into(),
         prefix: "scheduled".into(),
@@ -599,6 +604,8 @@ async fn scheduled_backup_controller_updates_prometheus_metrics_and_enforces_ret
         cipher: BackupCipher::Aes256Gcm,
         credentials: creds,
         extra_paths: Vec::new(),
+        retention_policy: None,
+        object_lock: None,
     };
 
     let before = backup_metrics_snapshot();
@@ -680,6 +687,7 @@ async fn local_encrypted_backup_roundtrip_and_aad_header_tamper_rejection() {
         encryption_key: Some(key.clone()),
         cipher: BackupCipher::Aes256Gcm,
         extra_paths: Vec::new(),
+        object_lock: None,
     };
 
     let target_file = backup_dir.path().join("cluster-local.tar.gz.enc");

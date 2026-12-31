@@ -261,6 +261,8 @@ pub async fn run_net_daemon(
     enable_sockmap: bool,
     enable_ebpf_lb: bool,
     enable_ebpf_policy: bool,
+    enable_xdp_nodeport: bool,
+    xdp_iface: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tachyk_api::probe_and_apply_process_tuning(false);
     let caps = NetCapabilities::probe();
@@ -314,6 +316,8 @@ pub async fn run_net_daemon(
             dns_target: Some(dns_local),
             masquerade_mark: 0x4000,
             enable_ebpf_lb,
+            enable_xdp_nodeport,
+            xdp_iface: xdp_iface.clone(),
         },
     );
 
@@ -325,7 +329,7 @@ pub async fn run_net_daemon(
         .as_ref()
         .map_or("disabled", |p| p.hook().as_str());
     println!(
-        "tachyk net started: api={addr} dns={} (workers={}, tcp={}, upstream={:?}) proxy={} dataplane={} service_dataplane={} sockmap={sockmap_mode} ebpf_lb={enable_ebpf_lb} ebpf_policy={ebpf_policy_mode} (cap_bpf={} cap_net_admin={} bpf_syscall={} reuseport_udp={} reuseport_tcp={} quickack={} splice={} rtnetlink={} nftables={})",
+        "tachyk net started: api={addr} dns={} (workers={}, tcp={}, upstream={:?}) proxy={} dataplane={} service_dataplane={} sockmap={sockmap_mode} ebpf_lb={enable_ebpf_lb} ebpf_policy={ebpf_policy_mode} xdp_nodeport={enable_xdp_nodeport} xdp_iface={:?} (cap_bpf={} cap_net_admin={} bpf_syscall={} reuseport_udp={} reuseport_tcp={} quickack={} splice={} rtnetlink={} nftables={})",
         dns_local,
         dns.worker_count(),
         dns.has_tcp(),
@@ -336,6 +340,7 @@ pub async fn run_net_daemon(
             .unwrap_or_else(|| "disabled".to_string()),
         caps.active_dataplane,
         caps.service_dataplane,
+        xdp_iface,
         caps.cap_bpf,
         caps.cap_net_admin,
         caps.bpf_syscall_ok,

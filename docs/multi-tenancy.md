@@ -1,5 +1,7 @@
 # Strict Multi-Tenancy Enforcement
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk` provides native, admission-time multi-tenancy enforcement combining `LimitRange` defaulting and bounds validation, `ResourceQuota` hard limits and live `status.used` accounting, Kubernetes Pod Security Standards (PSS), cross-namespace DNS/Service and `NetworkPolicy` isolation, and one-command tenant scaffolding.
 
 ## Admission Pipeline Order
@@ -40,7 +42,7 @@ Violations are rejected with HTTP `403 Forbidden`.
 Start the control plane with cluster-wide strict multi-tenancy isolation:
 
 ```bash
-tachyk serve --k8s-http 0.0.0.0:6443 --multi-tenancy-isolation
+tachyk serve --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt --multi-tenancy-isolation
 ```
 
 Or opt in per namespace using a label or annotation:
@@ -57,8 +59,14 @@ When isolation is active (cluster-wide or per namespace):
 
 - **Cross-namespace DNS discovery is blocked by default**: Pod queries for `<svc>.<other-ns>.svc.cluster.local` return `NXDOMAIN` unless an explicit `NetworkPolicy` permits cross-namespace access (`kube-system` remains reachable for cluster DNS).
 - **Cross-namespace traffic is denied by default** in `NetworkPolicyEngine` unless explicitly permitted by a `NetworkPolicy`, while same-namespace Pod-to-Pod traffic continues to work.
-- **Pod Security Standards** are enforced at admission:
-  - `baseline` (also the default for isolated tenant namespaces when `pod-security.kubernetes.io/enforce` is omitted): blocks `privileged: true`, `hostNetwork`, `hostPID`, `hostIPC`, `hostPath` volumes, `hostPort`, `procMount: Unmasked`, `seccompProfile.type: Unconfined`, and dangerous capabilities.
+- **Pod Security Standards** are enforced at admission. An explicit
+  `pod-security.kubernetes.io/enforce` label on the namespace takes precedence,
+  including for isolated tenant namespaces. When that label is omitted,
+  non-exempt namespaces use `--pod-security-default-level` (default
+  `restricted`). Isolated tenant namespaces use `baseline` if the cluster
+  default is set to `privileged` and the namespace has no explicit label.
+  See [Secure Product Defaults](security/secure-defaults.md).
+  - `baseline`: blocks `privileged: true`, `hostNetwork`, `hostPID`, `hostIPC`, `hostPath` volumes, `hostPort`, `procMount: Unmasked`, `seccompProfile.type: Unconfined`, and dangerous capabilities.
   - `restricted`: enforces all `baseline` rules plus `allowPrivilegeEscalation: false`, `runAsNonRoot: true` (`runAsUser != 0`), `capabilities.drop: ["ALL"]` (only `NET_BIND_SERVICE` may be added), and restricted volume types.
 
 ## Scaffolding a Tenant with `tachyk tenant create`

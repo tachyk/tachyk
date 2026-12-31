@@ -92,6 +92,74 @@ fn get_json(store: &Store, key: &str) -> Option<Value> {
     serde_json::from_slice(&entry.value).ok()
 }
 
+fn fill_missing_fields(current: &mut Value, snapshot: &Value) {
+    let (Some(current), Some(snapshot)) = (current.as_object_mut(), snapshot.as_object()) else {
+        return;
+    };
+    for (key, value) in snapshot {
+        match current.get_mut(key) {
+            Some(existing) => fill_missing_fields(existing, value),
+            None => {
+                current.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Writes controller-owned status, and optionally selected annotations, onto the
+/// latest stored object. A reconcile works from a snapshot taken at its start.
+/// Writing that snapshot back would restore spec fields, such as replicas, that
+/// a concurrent API update changed in the meantime.
+fn put_status_preserving_spec(
+    store: &Store,
+    key: &str,
+    expected_uid: &str,
+    snapshot: &Value,
+    annotation_keys: &[&str],
+) {
+    let Some(mut current) = get_json(store, key) else {
+        return;
+    };
+    if extract_uid(&current).as_deref() != Some(expected_uid) {
+        return;
+    }
+    if let Some(status) = snapshot.get("status").cloned()
+        && let Some(root) = current.as_object_mut()
+    {
+        root.insert("status".to_string(), status);
+    }
+    // Persist defaults the reconcile filled in, without replacing spec fields
+    // that a concurrent update already set.
+    if let Some(snapshot_spec) = snapshot.get("spec") {
+        if let Some(current_spec) = current.get_mut("spec") {
+            fill_missing_fields(current_spec, snapshot_spec);
+        } else if let Some(root) = current.as_object_mut() {
+            root.insert("spec".to_string(), snapshot_spec.clone());
+        }
+    }
+    if !annotation_keys.is_empty() {
+        let source = snapshot
+            .get("metadata")
+            .and_then(|m| m.get("annotations"))
+            .and_then(Value::as_object);
+        if let Some(source) = source
+            && let Some(md) = current.get_mut("metadata").and_then(Value::as_object_mut)
+        {
+            let ann = md
+                .entry("annotations".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(ann) = ann.as_object_mut() {
+                for key_name in annotation_keys {
+                    if let Some(value) = source.get(*key_name) {
+                        ann.insert((*key_name).to_string(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+    put_existing_json(store, key, expected_uid, &mut current);
+}
+
 fn put_json(store: &Store, key: &str, obj: &mut Value) {
     let next_rev = store.status().revision + 1;
     if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -236,6 +304,18 @@ fn is_owned_by(obj: &Value, owner_uid: &str) -> bool {
         .is_some_and(|refs| {
             refs.iter()
                 .any(|r| r.get("uid").and_then(Value::as_str) == Some(owner_uid))
+        })
+}
+
+fn is_controlled_by(obj: &Value, owner_uid: &str) -> bool {
+    obj.get("metadata")
+        .and_then(|m| m.get("ownerReferences"))
+        .and_then(Value::as_array)
+        .is_some_and(|refs| {
+            refs.iter().any(|r| {
+                r.get("uid").and_then(Value::as_str) == Some(owner_uid)
+                    && r.get("controller").and_then(Value::as_bool) == Some(true)
+            })
         })
 }
 
@@ -508,6 +588,34 @@ pub(crate) fn namespace_is_active(store: &Store, ns: &str) -> bool {
         return true;
     }
     store.list_prefix(b"k8s/v1/namespaces/_cluster/").is_empty()
+}
+
+/// Removes Pods left behind in namespaces that no longer exist.
+pub(crate) fn cleanup_pods_in_deleted_namespaces(
+    store: &Store,
+    registry: &EndpointRegistry,
+    ts: &str,
+) {
+    if store.list_prefix(b"k8s/v1/namespaces/_cluster/").is_empty() {
+        return;
+    }
+    for (key, pod) in list_json(store, "k8s/v1/pods/") {
+        let Some(ns) = pod.pointer("/metadata/namespace").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = pod.pointer("/metadata/name").and_then(Value::as_str) else {
+            continue;
+        };
+        if crate::lifecycle::is_protected_namespace(ns) || crate::lifecycle::has_finalizers(&pod) {
+            continue;
+        }
+        let ns_key = format!("k8s/v1/namespaces/_cluster/{ns}");
+        if store.get(ns_key.as_bytes()).is_none() {
+            let _ = store.delete(key.as_bytes());
+            crate::pod_bridge::delete_bridged_native_pod(store, ns, name);
+            on_pod_deleted(store, registry, ns, name, ts);
+        }
+    }
 }
 
 /// Reconciles a workload object after a create or update.
@@ -940,8 +1048,9 @@ fn reconcile_replicaset_or_rc(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if is_owned_by(&p, &owner_uid) {
+        if is_controlled_by(&p, &owner_uid) {
             // Release pods whose labels no longer match the selector.
+            // Non-controller owner references are preserved for garbage collection.
             if owner.get("spec").and_then(|s| s.get("selector")).is_some()
                 && !pod_matches_workload_selector(&p, &owner, is_rc)
             {
@@ -951,7 +1060,8 @@ fn reconcile_replicaset_or_rc(
                     .and_then(Value::as_array_mut)
                 {
                     refs.retain(|r| {
-                        r.get("uid").and_then(Value::as_str) != Some(owner_uid.as_str())
+                        !(r.get("uid").and_then(Value::as_str) == Some(owner_uid.as_str())
+                            && r.get("controller").and_then(Value::as_bool) == Some(true))
                     });
                 }
                 put_json(store, &k, &mut p);
@@ -1012,6 +1122,12 @@ fn reconcile_replicaset_or_rc(
                 break;
             }
             put_json(store, &pod_key, &mut pod);
+            if !namespace_is_active(store, ns) {
+                let _ = store.delete(pod_key.as_bytes());
+                crate::pod_bridge::delete_bridged_native_pod(store, ns, &cand);
+                on_pod_deleted(store, registry, ns, &cand, ts);
+                break;
+            }
             on_pod_changed(store, registry, ns, &pod, ts);
             existing_names.insert(cand.clone());
             owned_pods.push((cand, pod_key, pod));
@@ -1084,7 +1200,7 @@ fn reconcile_replicaset_or_rc(
         }
         root.insert("status".to_string(), st);
     }
-    put_existing_json(store, &key, &owner_uid, &mut owner);
+    put_status_preserving_spec(store, &key, &owner_uid, &owner, &[]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,6 +1247,16 @@ fn rs_template_hash(rs: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Serializes Deployment reconciliation.
+///
+/// ReplicaSet status updates reconcile the owning Deployment, and those can
+/// overlap the reconcile caused by a Deployment scale. If a second reconcile
+/// reads ReplicaSets after proportional scaling has resized one of them but
+/// before the desired-replicas annotation is updated, it treats the scale as
+/// still pending and distributes replicas again from the partial state. The
+/// old ReplicaSet then ends above its proportional share.
+static DEPLOYMENT_RECONCILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn reconcile_deployment(
     store: &Store,
     registry: &EndpointRegistry,
@@ -1138,6 +1264,9 @@ fn reconcile_deployment(
     name: &str,
     ts: &str,
 ) {
+    let _guard = DEPLOYMENT_RECONCILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !namespace_is_active(store, ns) {
         return;
     }
@@ -1281,7 +1410,16 @@ fn reconcile_deployment(
                 ts,
             );
         }
-        put_json(store, &key, &mut dep);
+        put_status_preserving_spec(
+            store,
+            &key,
+            &dep_uid,
+            &dep,
+            &[
+                "deployment.kubernetes.io/revision",
+                "deployment.kubernetes.io/desired-replicas",
+            ],
+        );
         reconcile_deployment_status_only(store, ns, name, ts);
         return;
     }
@@ -1652,7 +1790,16 @@ fn reconcile_deployment(
             );
         }
     }
-    put_json(store, &key, &mut dep);
+    put_status_preserving_spec(
+        store,
+        &key,
+        &dep_uid,
+        &dep,
+        &[
+            "deployment.kubernetes.io/revision",
+            "deployment.kubernetes.io/desired-replicas",
+        ],
+    );
     reconcile_deployment_status_only(store, ns, name, ts);
 }
 
@@ -1810,7 +1957,7 @@ fn reconcile_deployment_status_only(store: &Store, ns: &str, name: &str, ts: &st
             }),
         );
     }
-    put_existing_json(store, &key, &dep_uid, &mut dep);
+    put_status_preserving_spec(store, &key, &dep_uid, &dep, &[]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1823,6 +1970,10 @@ fn parse_statefulset_ordinal(sts_name: &str, pod_name: &str) -> Option<usize> {
     rest.parse::<usize>().ok()
 }
 
+/// Serializes StatefulSet reconciliation so a scale-down cannot be followed by
+/// pod creation from a reconcile that observed the previous replica count.
+static STATEFULSET_RECONCILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn reconcile_statefulset(
     store: &Store,
     registry: &EndpointRegistry,
@@ -1830,6 +1981,9 @@ fn reconcile_statefulset(
     name: &str,
     ts: &str,
 ) {
+    let _guard = STATEFULSET_RECONCILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let key = store_key("apps/v1", "statefulsets", Some(ns), name);
     let Some(mut sts) = get_json(store, &key) else {
         return;
@@ -2201,7 +2355,7 @@ fn reconcile_statefulset(
         }
         root.insert("status".to_string(), st);
     }
-    put_json(store, &key, &mut sts);
+    put_status_preserving_spec(store, &key, &sts_uid, &sts, &[]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2545,7 +2699,21 @@ fn pod_revision_hash(pod: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// Serializes DaemonSet reconciliation.
+///
+/// Pod status projection runs on a background task and reconciles the owning
+/// DaemonSet when a pod changes. Without this lock, that reconcile can overlap
+/// the reconcile triggered by a DaemonSet update. Both can observe the same
+/// node without a pod, for example right after a rollback deletes the pod that
+/// was updated, and each creates a replacement. The duplicate pending pods are
+/// counted as unavailable, which breaks a rollback that must keep at most
+/// maxUnavailable pods unavailable.
+static DAEMONSET_RECONCILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
+    let _guard = DAEMONSET_RECONCILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let key = store_key("apps/v1", "daemonsets", Some(ns), name);
     let Some(mut ds) = get_json(store, &key) else {
         return;
@@ -3199,7 +3367,7 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
         if has_deletion_timestamp(&p) {
             continue;
         }
-        if is_owned_by(&p, &job_uid) {
+        if is_controlled_by(&p, &job_uid) {
             if job.get("spec").and_then(|s| s.get("selector")).is_some()
                 && !pod_matches_workload_selector(&p, &job, false)
             {
@@ -3208,7 +3376,10 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
                     .and_then(|m| m.get_mut("ownerReferences"))
                     .and_then(Value::as_array_mut)
                 {
-                    refs.retain(|r| r.get("uid").and_then(Value::as_str) != Some(job_uid.as_str()));
+                    refs.retain(|r| {
+                        !(r.get("uid").and_then(Value::as_str) == Some(job_uid.as_str())
+                            && r.get("controller").and_then(Value::as_bool) == Some(true))
+                    });
                 }
                 put_json(store, &pk, &mut p);
                 continue;
@@ -4180,6 +4351,53 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_removes_pods_left_in_deleted_namespaces() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-29T21:00:00Z";
+        let mut ns = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "live" },
+            "status": { "phase": "Active" }
+        });
+        put_json(&store, "k8s/v1/namespaces/_cluster/live", &mut ns);
+        for (namespace, name, finalizers) in [
+            ("live", "keep", vec![]),
+            ("deleted", "orphan", vec![]),
+            ("deleted", "finalized", vec!["example.com/hold"]),
+        ] {
+            let mut pod = json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": name,
+                    "namespace": namespace,
+                    "finalizers": finalizers
+                },
+                "spec": { "containers": [{ "name": "app", "image": "nginx:latest" }] },
+                "status": { "phase": "Pending" }
+            });
+            put_json(
+                &store,
+                &store_key("v1", "pods", Some(namespace), name),
+                &mut pod,
+            );
+        }
+        store
+            .put(b"pods/deleted/orphan".to_vec(), b"native".to_vec())
+            .unwrap();
+
+        cleanup_pods_in_deleted_namespaces(&store, &registry, ts);
+
+        assert!(get_json(&store, "k8s/v1/pods/live/keep").is_some());
+        assert!(get_json(&store, "k8s/v1/pods/deleted/orphan").is_none());
+        assert!(store.get(b"pods/deleted/orphan").is_none());
+        assert!(get_json(&store, "k8s/v1/pods/deleted/finalized").is_some());
+    }
+
+    #[test]
     fn indexed_job_with_success_policy_succeeds_when_all_indexes_succeed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store =
@@ -4488,6 +4706,79 @@ mod tests {
         // Spec replicas on the Deployment remains 1337 as mutated.
         let stored_dep = get_json(&store, &dep_key).unwrap();
         assert_eq!(stored_dep["spec"]["replicas"], json!(1337));
+    }
+
+    #[test]
+    fn replication_controller_preserves_noncontroller_owner_on_selector_mismatch() {
+        let dir = std::env::temp_dir().join(format!("tachyk-rc-owner-{}", next_ctrl_uid("t")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-29T17:00:00Z";
+        let stay_ref = json!({
+            "apiVersion": "v1", "kind": "ReplicationController",
+            "name": "stay", "uid": "stay-uid", "blockOwnerDeletion": true
+        });
+        let delete_ref = json!({
+            "apiVersion": "v1", "kind": "ReplicationController",
+            "name": "delete", "uid": "delete-uid", "controller": true, "blockOwnerDeletion": true
+        });
+        let pod_key = "k8s/v1/pods/default/shared-pod";
+        let mut pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {
+                "name": "shared-pod", "namespace": "default", "uid": "pod-shared",
+                "labels": { "name": "delete" },
+                "ownerReferences": [delete_ref.clone(), stay_ref.clone()]
+            },
+            "spec": { "containers": [{ "name": "c", "image": "busybox" }] },
+            "status": { "phase": "Running" }
+        });
+        put_json(&store, pod_key, &mut pod);
+        for name in ["stay", "delete"] {
+            let mut rc = json!({
+                "apiVersion": "v1", "kind": "ReplicationController",
+                "metadata": { "name": name, "namespace": "default", "uid": format!("{name}-uid") },
+                "spec": {
+                    "replicas": if name == "stay" { 0 } else { 1 },
+                    "selector": { "name": name },
+                    "template": {
+                        "metadata": { "labels": { "name": name } },
+                        "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+                    }
+                }
+            });
+            put_json(
+                &store,
+                &store_key("v1", "replicationcontrollers", Some("default"), name),
+                &mut rc,
+            );
+        }
+        let reconcile = |name: &str| {
+            reconcile_workload(
+                &store,
+                &registry,
+                "v1",
+                "replicationcontrollers",
+                "default",
+                name,
+                ts,
+            );
+        };
+        reconcile("stay");
+        let shared = get_json(&store, pod_key).unwrap();
+        assert_eq!(
+            shared["metadata"]["ownerReferences"],
+            json!([delete_ref, stay_ref.clone()])
+        );
+
+        let mut surviving = shared;
+        surviving["metadata"]["ownerReferences"] = json!([stay_ref.clone()]);
+        put_json(&store, pod_key, &mut surviving);
+        reconcile("stay");
+        let preserved = get_json(&store, pod_key).expect("non-controller owner preserves pod");
+        assert_eq!(preserved["metadata"]["ownerReferences"], json!([stay_ref]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5265,5 +5556,108 @@ mod tests {
         );
         let pods_rb2 = list_json(&store, &store_prefix("v1", "pods", Some("default")));
         assert_eq!(pods_rb2[0].1["metadata"]["name"], rb_pod_name);
+    }
+
+    #[test]
+    fn concurrent_daemonset_reconciles_do_not_duplicate_pods_on_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-29T12:00:00Z";
+
+        for nname in ["n1", "n2", "n3"] {
+            let mut node = json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": { "name": nname },
+                "spec": {},
+                "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+            });
+            put_json(&store, &format!("k8s/v1/nodes/_cluster/{nname}"), &mut node);
+        }
+
+        let ds_key = store_key("apps/v1", "daemonsets", Some("default"), "ds-race");
+        let mut ds = json!({
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": { "name": "ds-race", "namespace": "default", "uid": "ds-uid-race", "generation": 1 },
+            "spec": {
+                "selector": { "matchLabels": { "app": "ds-race" } },
+                "updateStrategy": { "type": "RollingUpdate", "rollingUpdate": { "maxUnavailable": 1 } },
+                "template": {
+                    "metadata": { "labels": { "app": "ds-race" } },
+                    "spec": { "containers": [{ "name": "c", "image": "app:v1" }] }
+                }
+            }
+        });
+        put_json(&store, &ds_key, &mut ds);
+        let reconcile = || {
+            reconcile_workload(
+                &store,
+                &registry,
+                "apps/v1",
+                "daemonsets",
+                "default",
+                "ds-race",
+                ts,
+            );
+        };
+        let mark_ready = || {
+            for (key, mut pod) in list_json(&store, &store_prefix("v1", "pods", Some("default"))) {
+                pod["status"] = json!({
+                    "phase": "Running",
+                    "conditions": [{ "type": "Ready", "status": "True" }]
+                });
+                put_json(&store, &key, &mut pod);
+            }
+        };
+        let pods_per_node = || {
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for (_, pod) in list_json(&store, &store_prefix("v1", "pods", Some("default"))) {
+                let node = pod["spec"]["nodeName"].as_str().unwrap_or("").to_string();
+                *counts.entry(node).or_default() += 1;
+            }
+            counts
+        };
+
+        reconcile();
+        mark_ready();
+        assert_eq!(pods_per_node().len(), 3);
+
+        for round in 0..40 {
+            let mut updated = get_json(&store, &ds_key).unwrap();
+            updated["spec"]["template"]["spec"]["containers"][0]["image"] =
+                json!("foo:non-existent");
+            put_json(&store, &ds_key, &mut updated);
+            reconcile();
+
+            let mut rolled_back = get_json(&store, &ds_key).unwrap();
+            rolled_back["spec"]["template"]["spec"]["containers"][0]["image"] = json!("app:v1");
+            put_json(&store, &ds_key, &mut rolled_back);
+
+            // The rollback request and pod-status projection reconcile concurrently.
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(reconcile);
+                }
+            });
+
+            let counts = pods_per_node();
+            assert!(
+                counts.values().all(|count| *count <= 1),
+                "round {round}: duplicate DaemonSet pods on one node: {counts:?}"
+            );
+            let unavailable = list_json(&store, &store_prefix("v1", "pods", Some("default")))
+                .iter()
+                .filter(|(_, pod)| !pod_is_ready(pod))
+                .count();
+            assert!(
+                unavailable <= 1,
+                "round {round}: {unavailable} unavailable pods after rollback, maxUnavailable is 1"
+            );
+
+            reconcile();
+            mark_ready();
+        }
     }
 }

@@ -38,6 +38,7 @@ async fn zero_downtime_server_and_client_mtls_rotation() {
             tls_config: Some(server_tls),
             rbac: Some(rbac),
             audit: None,
+            ..ServerSecurity::default()
         }),
     )
     .await

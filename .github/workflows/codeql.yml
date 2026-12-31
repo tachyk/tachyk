@@ -5,15 +5,25 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'assets/**'
   schedule:
     - cron: '19 7 * * 1'
 
-permissions: read-all
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     permissions:
       actions: read
       contents: read
@@ -32,6 +42,103 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+        if: matrix.language == 'rust'
+
+      # The CodeQL Rust extractor runs "cargo metadata" to load the workspace,
+      # even with build-mode none. Ephemeral pull request VMs ship no Rust
+      # toolchain, and the persistent runners do not reliably put cargo on
+      # PATH. Without cargo, every Rust file is extracted with errors and the
+      # analysis silently reports nothing, so install the pinned toolchain
+      # (rust-toolchain.toml) before extraction.
+      - name: Install Rust toolchain
+        if: matrix.language == 'rust'
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' "$GITHUB_WORKSPACE/rust-toolchain.toml")"
+          if [[ ! "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected an exact stable Rust version in rust-toolchain.toml"
+            exit 1
+          fi
+
+          # Use rustup from PATH, which includes job-private proxies when present,
+          # or the runner's existing Cargo home when that is not on PATH.
+          rustup_bin=""
+          candidate="$(command -v rustup || true)"
+          if [ -n "$candidate" ] && RUSTUP_AUTO_INSTALL=0 "$candidate" --version >/dev/null 2>&1; then
+            rustup_bin="$candidate"
+          fi
+          if [ -z "$rustup_bin" ]; then
+            candidate="$HOME/.cargo/bin/rustup"
+            if [ -n "${CARGO_HOME:-}" ]; then
+              candidate="$CARGO_HOME/bin/rustup"
+            fi
+            if [ -x "$candidate" ] && RUSTUP_AUTO_INSTALL=0 "$candidate" --version >/dev/null 2>&1; then
+              rustup_bin="$candidate"
+            fi
+          fi
+
+          if [ -z "$rustup_bin" ]; then
+            rustup_version=1.29.4
+            case "$RUNNER_OS-$RUNNER_ARCH" in
+              Linux-X64)
+                target=x86_64-unknown-linux-gnu
+                sha256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+                ;;
+              Linux-ARM64)
+                target=aarch64-unknown-linux-gnu
+                sha256=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
+                ;;
+              *)
+                echo "::error::Unsupported runner platform: $RUNNER_OS-$RUNNER_ARCH"
+                exit 1
+                ;;
+            esac
+            test -n "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+            private="$(mktemp -d "$RUNNER_TEMP/codeql-rustup.XXXXXX")"
+            installer="$private/rustup"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 5 \
+              --location --silent --show-error --fail \
+              --output "$installer" \
+              "https://static.rust-lang.org/rustup/archive/$rustup_version/$target/rustup-init"
+            if ! echo "$sha256  $installer" | sha256sum -c -; then
+              rm -rf -- "$private"
+              echo "::error::The downloaded rustup binary does not match the pinned SHA-256 checksum."
+              exit 1
+            fi
+            # The verified rustup binary also serves as the proxy for the Rust
+            # commands. Keep it private to this job instead of writing to a shared home.
+            chmod 0700 "$installer"
+            for proxy in cargo rustc rustdoc rustfmt clippy-driver cargo-clippy cargo-fmt; do
+              ln -s rustup "$private/$proxy"
+            done
+            rustup_bin="$installer"
+          fi
+
+          bin_dir="$(dirname "$rustup_bin")"
+          export PATH="$bin_dir:$PATH"
+          if [ ! -x "$bin_dir/cargo" ] || [ ! -x "$bin_dir/rustc" ]; then
+            echo "::error::cargo and rustc proxies are missing next to $rustup_bin"
+            exit 1
+          fi
+
+          "$rustup_bin" toolchain install "$toolchain" --profile minimal --no-self-update
+          export RUSTUP_TOOLCHAIN="$toolchain"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+
+      - name: Verify Rust toolchain is available
+        if: matrix.language == 'rust'
+        run: |
+          command -v cargo
+          command -v rustc
+          cargo --version
+          rustc --version
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
@@ -43,3 +150,26 @@ jobs:
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:${{ matrix.language }}"
+
+      # A CodeQL run that extracts no Rust files still succeeds and uploads an
+      # empty result set, which closes open alerts as fixed. Fail the job
+      # instead, so a broken extraction is visible.
+      - name: Fail if no Rust files were extracted without error
+        if: matrix.language == 'rust'
+        run: |
+          set -euo pipefail
+          db="$RUNNER_TEMP/codeql_databases/rust"
+          codeql="$(find -L "$RUNNER_TOOL_CACHE/CodeQL" -type f -name codeql -path '*/codeql/codeql' | sort | tail -n 1)"
+          if [ -z "$codeql" ] || [ ! -d "$db" ]; then
+            echo "::error::Cannot locate the CodeQL CLI or the Rust database to verify extraction."
+            exit 1
+          fi
+          queries="$(dirname "$codeql")/qlpacks/codeql/rust-queries"
+          query="$(find -L "$queries" -type f -name NumberOfSuccessfullyExtractedFiles.ql | sort | tail -n 1)"
+          "$codeql" query run -d "$db" "$query" --output="$RUNNER_TEMP/rust-extracted.bqrs"
+          extracted="$("$codeql" bqrs decode --format=csv "$RUNNER_TEMP/rust-extracted.bqrs" | tail -n 1 | tr -d '"')"
+          echo "Rust files extracted without error: $extracted"
+          if ! [ "$extracted" -gt 0 ] 2>/dev/null; then
+            echo "::error::CodeQL extracted $extracted Rust files without error; the Rust analysis is not valid."
+            exit 1
+          fi

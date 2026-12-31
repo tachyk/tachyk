@@ -7,6 +7,7 @@ name: defensive-security
 on:
   pull_request:
     paths:
+      - '.github/actions/isolate-cargo-home/**'
       - 'crates/**'
       - 'xtask/**'
       - 'fuzz/**'
@@ -24,9 +25,11 @@ on:
       - '.github/workflows/schemathesis-requirements.txt'
       - '.github/workflows/ci.yml'
       - '.github/workflows/cflite.yml'
+      - '!**/*.md'
   push:
     branches: [main]
     paths:
+      - '.github/actions/isolate-cargo-home/**'
       - 'crates/**'
       - 'xtask/**'
       - 'fuzz/**'
@@ -52,109 +55,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_AUDIT_RELEASE: "0.23.0"
-  CARGO_AUDIT_SHA256: "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
-  CARGO_DENY_RELEASE: "0.22.3"
-  CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
   KUBESCAPE_RELEASE: "4.0.23"
   KUBESCAPE_SHA256: "f45a23693afc143b0930bc8980c392f575fb9f833e17322ea8ba6e90aa4083b2"
   KUBE_BENCH_RELEASE: "0.17.0"
   KUBE_BENCH_SHA256: "6cdba6e4a191beca209270b4ff8d4f49405a865532b648f29c3b97ab110567ff"
 
 jobs:
-  dependency-audit:
-    name: Dependency audit (cargo-audit, cargo-deny)
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # cargo-audit and cargo-deny run as cargo subcommands, and the
-      # self-hosted runners do not all have cargo on PATH.
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Install cargo-audit and cargo-deny
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/sectools"
-          cd "$RUNNER_TEMP/sectools"
-          curl -sSfL -o cargo-audit.tgz "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_RELEASE}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_RELEASE}.tgz"
-          echo "${CARGO_AUDIT_SHA256}  cargo-audit.tgz" | sha256sum -c -
-          tar xzf cargo-audit.tgz
-          curl -sSfL -o cargo-deny.tgz "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_RELEASE}/cargo-deny-${CARGO_DENY_RELEASE}-x86_64-unknown-linux-musl.tar.gz"
-          echo "${CARGO_DENY_SHA256}  cargo-deny.tgz" | sha256sum -c -
-          tar xzf cargo-deny.tgz
-          echo "$RUNNER_TEMP/sectools/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_RELEASE}" >> "$GITHUB_PATH"
-          echo "$RUNNER_TEMP/sectools/cargo-deny-${CARGO_DENY_RELEASE}-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
-
-      - name: cargo-audit (workspace)
-        run: cargo audit --deny warnings
-
-      - name: cargo-audit (fuzz targets)
-        working-directory: fuzz
-        run: cargo audit --deny warnings
-
-      - name: cargo-deny (advisories, licenses, bans, sources)
-        run: cargo deny --locked check advisories licenses bans sources
-
-      - name: cargo-deny (fuzz targets)
-        working-directory: fuzz
-        run: cargo deny --locked check advisories licenses bans sources
-
-  fuzz-smoke:
-    name: Fuzz smoke (cargo-fuzz)
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: nightly-2026-12-25
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: fuzz
-          shared-key: fuzz-smoke
-
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --version 0.13.2 --locked
-
-      - name: Build fuzz targets
-        working-directory: fuzz
-        run: cargo fuzz build
-
-      - name: Run bounded fuzz smoke
-        working-directory: fuzz
-        run: |
-          set -euo pipefail
-          for target in parse_k8s_yaml decode_wal_frames parse_quantities; do
-            echo "::group::cargo fuzz run ${target}"
-            cargo fuzz run "$target" -- -max_total_time=30 -rss_limit_mb=4096 -timeout=10
-            echo "::endgroup::"
-          done
-
-      - name: Upload crash artifacts
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-smoke-artifacts
-          path: fuzz/artifacts
-          if-no-files-found: ignore
-          retention-days: 7
-
   hardening-regression:
     name: Hardening regression tests (RBAC, NetworkPolicy, Seccomp, Landlock, mTLS)
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 40
     env:
       TACHYK_REQUIRE_SANDBOX: "1"
@@ -163,7 +79,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Kernel sandbox support
@@ -186,14 +106,20 @@ jobs:
 
   api-security:
     name: API contract and auth fuzzing (Schemathesis)
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build tachyk and xtask
@@ -227,32 +153,18 @@ jobs:
       - name: Start tachyk serve with RBAC and a static admin token
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/tachyk-api"
-          nohup ./target/debug/tachyk serve \
-            --data-dir "$RUNNER_TEMP/tachyk-api/data" \
-            --listen 127.0.0.1:17443 \
-            --k8s-http 127.0.0.1:16443 \
+          bash scripts/ci-start-test-server.sh "$RUNNER_TEMP/tachyk-api" \
+            --insecure-cleartext-http \
             --rbac \
-            --k8s-token ci-admin-token=admin \
-            > "$RUNNER_TEMP/tachyk-api/serve.log" 2>&1 &
-          echo "$!" > "$RUNNER_TEMP/tachyk-api/serve.pid"
-          for _ in $(seq 1 60); do
-            if curl -fsS -o /dev/null http://127.0.0.1:16443/healthz; then
-              exit 0
-            fi
-            sleep 1
-          done
-          cat "$RUNNER_TEMP/tachyk-api/serve.log"
-          echo "::error::tachyk serve did not become ready"
-          exit 1
+            --k8s-token ci-admin-token=admin
 
       - name: Unauthenticated and invalid-token requests must be rejected
-        run: cargo xtask api-auth-check --base-url http://127.0.0.1:16443 --token ci-admin-token
+        run: cargo xtask api-auth-check --base-url "http://127.0.0.1:$TACHYK_CI_HTTP_PORT" --token ci-admin-token
 
       - name: Schemathesis contract fuzzing with the admin token
         run: |
           set -euo pipefail
-          schemathesis run http://127.0.0.1:16443/openapi/v2 \
+          schemathesis run "http://127.0.0.1:$TACHYK_CI_HTTP_PORT/openapi/v2" \
             -H "Authorization: Bearer ci-admin-token" \
             --checks not_a_server_error \
             --phases fuzzing \
@@ -265,9 +177,9 @@ jobs:
       - name: Server stays healthy after fuzzing
         run: |
           set -euo pipefail
-          curl -fsS http://127.0.0.1:16443/healthz
-          curl -fsS http://127.0.0.1:16443/readyz
-          cargo xtask api-auth-check --base-url http://127.0.0.1:16443 --token ci-admin-token
+          curl -fsS "http://127.0.0.1:$TACHYK_CI_HTTP_PORT/healthz"
+          curl -fsS "http://127.0.0.1:$TACHYK_CI_HTTP_PORT/readyz"
+          cargo xtask api-auth-check --base-url "http://127.0.0.1:$TACHYK_CI_HTTP_PORT" --token ci-admin-token
 
       - name: Upload reports and server log
         if: always()
@@ -289,14 +201,20 @@ jobs:
 
   cluster-posture:
     name: Cluster posture (Kubescape, kube-bench)
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build tachyk and xtask
@@ -323,27 +241,15 @@ jobs:
       - name: Start local single-node tachyk API
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/tachyk-posture"
-          nohup ./target/debug/tachyk serve \
-            --data-dir "$RUNNER_TEMP/tachyk-posture/data" \
-            --listen 127.0.0.1:17443 \
-            --k8s-http 127.0.0.1:16443 \
-            > "$RUNNER_TEMP/tachyk-posture/serve.log" 2>&1 &
-          echo "$!" > "$RUNNER_TEMP/tachyk-posture/serve.pid"
-          for _ in $(seq 1 60); do
-            if curl -fsS -o /dev/null http://127.0.0.1:16443/healthz; then
-              break
-            fi
-            sleep 1
-          done
-          curl -fsS -o /dev/null http://127.0.0.1:16443/healthz
-          cat > "$RUNNER_TEMP/tachyk-posture/kubeconfig" <<'EOF'
+          bash scripts/ci-start-test-server.sh "$RUNNER_TEMP/tachyk-posture" --insecure-cleartext-http
+          port="$(cat "$RUNNER_TEMP/tachyk-posture/http-port")"
+          cat > "$RUNNER_TEMP/tachyk-posture/kubeconfig" <<EOF
           apiVersion: v1
           kind: Config
           clusters:
           - name: tachyk
             cluster:
-              server: http://127.0.0.1:16443
+              server: http://127.0.0.1:$port
           contexts:
           - name: tachyk
             context:

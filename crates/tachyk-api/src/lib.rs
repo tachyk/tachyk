@@ -1,7 +1,23 @@
+pub mod io_uring_net;
+pub mod kernel_security;
 pub mod kernel_tune;
 pub mod protocol;
 pub mod seccomp;
 
+pub use io_uring_net::{
+    IoUringNetConfig, IoUringNetMetricsSnapshot, IoUringNetMode, IoUringNetProbe,
+    IoUringNetReactor, NetStream, io_uring_net_metrics, probe_io_uring_net,
+    wrap_optional_tcp_stream,
+};
+
+pub use kernel_security::{
+    FeatureStatus, KERNEL_HARDENING_SYSCTLS, KernelFeatureCheck, KernelSecurityInventory,
+    KernelSysctlSpec, ShadowStackStatus, StrictKernelEvaluation, SysctlApplyResult,
+    apply_kernel_hardening_sysctls, apply_mdwe, apply_no_new_privs, probe_mdwe_supported,
+    probe_no_new_privs, probe_openat2_supported, probe_shadow_stack, try_enable_shadow_stack,
+};
+#[cfg(target_os = "linux")]
+pub use kernel_security::{drop_all_capabilities_including_ambient, openat2_beneath};
 pub use kernel_tune::{
     KernelCapabilities, LandlockEnforcementReport, LandlockPolicy, PreparedLandlockRuleset,
     TcpListenerTuneOptions, apply_landlock_sandbox, apply_process_non_dumpable,
@@ -19,16 +35,17 @@ pub use rustls;
 pub use seccomp::{
     SeccompAction, SeccompEnforcementReport, SeccompProfile, SockFilter, apply_seccomp_profile,
     compile_bpf_program, install_precompiled_seccomp_bpf, is_agent_seccomp_enforced,
-    is_serve_seccomp_enforced, probe_seccomp_available, record_seccomp_enforced,
+    is_serve_seccomp_enforced, probe_seccomp_available, probe_seccomp_user_notif,
+    record_seccomp_enforced,
 };
 
 use bytes::{Buf, BytesMut};
 use protocol::{
-    FLAG_AT_REVISION, FLAG_DURABLE, FRAME_HEADER_LEN, Opcode, ProtocolError, RollbackApplyReq,
-    RollbackDeleteResp, RollbackNameReq, RollbackSaveReq, decode_entry_at, decode_get_at_rev_slice,
-    decode_list_resp, decode_put_payload, decode_snapshot_stats, decode_status, decode_watch_event,
-    decode_write_resp, encode_entry_into, encode_frame_bytes, encode_frame_into,
-    encode_get_at_rev_payload, encode_list_resp_into, encode_put_payload,
+    FLAG_AT_REVISION, FLAG_CONSISTENT, FLAG_DURABLE, FRAME_HEADER_LEN, Opcode, ProtocolError,
+    RollbackApplyReq, RollbackDeleteResp, RollbackNameReq, RollbackSaveReq, decode_entry_at,
+    decode_get_at_rev_slice, decode_list_resp, decode_put_payload, decode_snapshot_stats,
+    decode_status, decode_watch_event, decode_write_resp, encode_entry_into, encode_frame_bytes,
+    encode_frame_into, encode_get_at_rev_payload, encode_list_resp_into, encode_put_payload,
     encode_snapshot_stats_into, encode_status_into, encode_watch_event_into,
     encode_write_resp_into, read_frame_buffered, try_peek_frame, write_frame,
 };
@@ -41,7 +58,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use tachyk_security::{AuditLogger, RbacEngine, Verb, extract_cn_from_der};
+use tachyk_security::{
+    AuditLogger, KtlsComponent, KtlsMode, MaybeKtlsClientStream, MaybeKtlsServerStream, RbacEngine,
+    Verb, accept_maybe_ktls, connect_maybe_ktls, prepare_client_config_for_ktls,
+    prepare_server_config_for_ktls,
+};
 use tachyk_store::{
     Entry, NamedSnapshotMeta, RollbackApplyOptions, RollbackApplyResult, RollbackDiff, Store,
     StoreStatus, WatchError, WatchEvent,
@@ -129,6 +150,10 @@ pub trait WriteBackend: Send + Sync {
     fn cluster_status(&self) -> Option<String> {
         None
     }
+
+    fn get_consistent(&self, _key: bytes::Bytes) -> BoxFuture<'_, Result<Option<Entry>, String>> {
+        Box::pin(async { Err("consistent reads are not supported by this backend".to_string()) })
+    }
 }
 
 /// Optional transport & authorization security settings for `Server`.
@@ -137,6 +162,7 @@ pub struct ServerSecurity {
     pub tls_config: Option<Arc<rustls::ServerConfig>>,
     pub rbac: Option<Arc<RbacEngine>>,
     pub audit: Option<Arc<AuditLogger>>,
+    pub ktls_mode: KtlsMode,
 }
 
 /// Async binary low-latency server supporting both Unix Domain Sockets and TCP (TCP_NODELAY),
@@ -146,6 +172,7 @@ pub struct Server {
     store: Arc<Store>,
     write_backend: Option<Arc<dyn WriteBackend>>,
     security: Option<Arc<ServerSecurity>>,
+    io_uring_net: Option<Arc<IoUringNetReactor>>,
 }
 
 impl Server {
@@ -215,7 +242,14 @@ impl Server {
             store,
             write_backend,
             security,
+            io_uring_net: None,
         })
+    }
+
+    /// Attaches an optional `io_uring` network receive reactor to accepted TCP connections.
+    pub fn with_io_uring_net(mut self, reactor: Option<Arc<IoUringNetReactor>>) -> Self {
+        self.io_uring_net = reactor;
+        self
     }
 
     pub fn local_endpoint(&self) -> io::Result<Endpoint> {
@@ -233,16 +267,22 @@ impl Server {
             ListenerKind::Tcp(listeners) => {
                 let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
                 let mut accept_tasks = Vec::with_capacity(listeners.len());
+                let ktls_mode = self
+                    .security
+                    .as_ref()
+                    .map(|s| s.ktls_mode)
+                    .unwrap_or(KtlsMode::Off);
                 let tls_acceptor = self
                     .security
                     .as_ref()
                     .and_then(|s| s.tls_config.as_ref())
-                    .map(|cfg| TlsAcceptor::from(Arc::clone(cfg)));
+                    .map(|cfg| TlsAcceptor::from(prepare_server_config_for_ktls(cfg, ktls_mode)));
                 for listener in listeners {
                     let store = Arc::clone(&self.store);
                     let wb = self.write_backend.clone();
                     let sec = self.security.clone();
                     let acceptor = tls_acceptor.clone();
+                    let uring_net = self.io_uring_net.clone();
                     let mut stop_rx = stop_tx.subscribe();
                     accept_tasks.push(tokio::spawn(async move {
                         loop {
@@ -252,12 +292,19 @@ impl Server {
                                 res = listener.accept() => {
                                     if let Ok((stream, _)) = res {
                                         kernel_tune::tune_tcp_stream(&stream);
+                                        let net_stream = if acceptor.is_some()
+                                            && ktls_mode.uses_direct_kernel_socket()
+                                        {
+                                            NetStream::Tokio(stream)
+                                        } else {
+                                            wrap_optional_tcp_stream(uring_net.as_deref(), stream)
+                                        };
                                         let s = Arc::clone(&store);
                                         let b = wb.clone();
                                         let sc = sec.clone();
                                         let acc = acceptor.clone();
                                         tokio::spawn(async move {
-                                            handle_tcp_connection(stream, s, b, sc, acc).await;
+                                            handle_tcp_connection(net_stream, s, b, sc, acc, ktls_mode).await;
                                         });
                                     }
                                 }
@@ -296,25 +343,39 @@ impl Server {
 }
 
 async fn handle_tcp_connection(
-    stream: TcpStream,
+    stream: NetStream,
     store: Arc<Store>,
     write_backend: Option<Arc<dyn WriteBackend>>,
     security: Option<Arc<ServerSecurity>>,
     tls_acceptor: Option<TlsAcceptor>,
+    ktls_mode: KtlsMode,
 ) {
-    kernel_tune::tune_tcp_stream(&stream);
     if let Some(acceptor) = tls_acceptor {
-        let Ok(tls_stream) = acceptor.accept(stream).await else {
-            return;
-        };
-        let subject = tls_stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .and_then(|cert| extract_cn_from_der(cert.as_ref()))
-            .unwrap_or_else(|| "unknown".to_string());
-        handle_connection(tls_stream, store, write_backend, security, subject).await;
+        match stream {
+            NetStream::Tokio(tcp) => {
+                let Ok(accepted) =
+                    accept_maybe_ktls(&acceptor, tcp, ktls_mode, KtlsComponent::Api).await
+                else {
+                    return;
+                };
+                let subject = accepted.peer_cn.unwrap_or_else(|| "unknown".to_string());
+                handle_connection(accepted.stream, store, write_backend, security, subject).await;
+            }
+            #[cfg(target_os = "linux")]
+            stream @ NetStream::Uring(_) => {
+                let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let subject = tls_stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certs| certs.first())
+                    .and_then(|cert| tachyk_security::extract_cn_from_der(cert.as_ref()))
+                    .unwrap_or_else(|| "unknown".to_string());
+                handle_connection(tls_stream, store, write_backend, security, subject).await;
+            }
+        }
     } else {
         handle_connection(
             stream,
@@ -342,10 +403,24 @@ impl StreamQuickAck for TcpStream {
     }
 }
 
-impl StreamQuickAck for tokio_rustls::server::TlsStream<TcpStream> {
+impl StreamQuickAck for MaybeKtlsServerStream {
     #[inline]
     fn rearm_quickack(&self) {
-        kernel_tune::set_tcp_quickack(self.get_ref().0);
+        kernel_tune::set_tcp_quickack(self.tcp_stream());
+    }
+}
+
+impl StreamQuickAck for NetStream {
+    #[inline]
+    fn rearm_quickack(&self) {
+        NetStream::rearm_quickack(self);
+    }
+}
+
+impl StreamQuickAck for tokio_rustls::server::TlsStream<NetStream> {
+    #[inline]
+    fn rearm_quickack(&self) {
+        self.get_ref().0.rearm_quickack();
     }
 }
 
@@ -470,6 +545,17 @@ async fn handle_connection<S>(
                                 }
                             }
                             Err(e) => Err(e.to_string()),
+                        }
+                    } else if (flags & FLAG_CONSISTENT) != 0 {
+                        match check_auth_bytes(security.as_ref(), &subject, Verb::Get, payload) {
+                            Ok(()) => match &write_backend {
+                                Some(wb) => {
+                                    wb.get_consistent(bytes::Bytes::copy_from_slice(payload))
+                                        .await
+                                }
+                                None => Ok(store.get(payload)),
+                            },
+                            Err(msg) => Err(msg),
                         }
                     } else {
                         match check_auth_bytes(security.as_ref(), &subject, Verb::Get, payload) {
@@ -785,9 +871,21 @@ async fn handle_connection<S>(
                     if !flush_wire(&mut stream, &mut wire_buf).await {
                         return;
                     }
-                    // Stream events until client disconnects.
+                    // Stream events until client disconnects (also monitor incoming EOF/close
+                    // so idle watch disconnects are detected promptly via io_uring/epoll).
+                    let mut eof_probe = [0u8; 64];
                     loop {
-                        match watch.recv().await {
+                        let ev_res = tokio::select! {
+                            biased;
+                            ev = watch.recv() => ev,
+                            read_res = stream.read(&mut eof_probe) => {
+                                match read_res {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(_) => continue,
+                                }
+                            }
+                        };
+                        match ev_res {
                             Ok(ev) => {
                                 if encode_frame_into(
                                     &mut wire_buf,
@@ -1360,7 +1458,7 @@ async fn handle_connection<S>(
 }
 enum ClientStream {
     Tcp(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Tls(Box<MaybeKtlsClientStream>),
     Unix(UnixStream),
 }
 
@@ -1401,6 +1499,16 @@ impl Client {
         tls_config: Arc<rustls::ClientConfig>,
         server_name: &str,
     ) -> Result<Self, ApiError> {
+        Self::connect_tls_with_ktls(endpoint, tls_config, server_name, KtlsMode::Off).await
+    }
+
+    /// Connects to a TCP endpoint using strict TLS 1.3 mTLS with optional Linux kTLS offload.
+    pub async fn connect_tls_with_ktls(
+        endpoint: &Endpoint,
+        tls_config: Arc<rustls::ClientConfig>,
+        server_name: &str,
+        ktls_mode: KtlsMode,
+    ) -> Result<Self, ApiError> {
         let Endpoint::Tcp(addr) = endpoint else {
             return Err(ApiError::InvalidEndpoint(
                 "mTLS is only supported on TCP endpoints".to_string(),
@@ -1411,8 +1519,9 @@ impl Client {
         let sni = ServerName::try_from(server_name.to_string()).map_err(|_| {
             ApiError::InvalidEndpoint(format!("invalid TLS server name: {server_name}"))
         })?;
-        let connector = TlsConnector::from(tls_config);
-        let tls = connector.connect(sni, tcp).await?;
+        let prepared = prepare_client_config_for_ktls(&tls_config, ktls_mode);
+        let connector = TlsConnector::from(prepared);
+        let tls = connect_maybe_ktls(&connector, sni, tcp, ktls_mode, KtlsComponent::Api).await?;
         Ok(Self {
             stream: ClientStream::Tls(Box::new(tls)),
             next_id: 1,
@@ -1448,7 +1557,7 @@ impl Client {
                 )
                 .await?;
                 let f = read_frame_buffered(s.as_mut(), &mut self.read_buf).await?;
-                kernel_tune::set_tcp_quickack(s.get_ref().0);
+                kernel_tune::set_tcp_quickack(s.tcp_stream());
                 Ok(f)
             }
             ClientStream::Unix(s) => {
@@ -1471,6 +1580,22 @@ impl Client {
 
     pub async fn get(&mut self, key: &[u8]) -> Result<Option<Entry>, ApiError> {
         let resp = self.roundtrip(Opcode::Get, 0, key).await?;
+        match resp.opcode {
+            Opcode::Ok => {
+                let mut pos = 0;
+                Ok(Some(decode_entry_at(&resp.payload, &mut pos)?))
+            }
+            Opcode::NotFound => Ok(None),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    /// Reads a key with linearizable consistency from a replicated cluster.
+    pub async fn get_consistent(&mut self, key: &[u8]) -> Result<Option<Entry>, ApiError> {
+        let resp = self.roundtrip(Opcode::Get, FLAG_CONSISTENT, key).await?;
         match resp.opcode {
             Opcode::Ok => {
                 let mut pos = 0;

@@ -1,5 +1,7 @@
 # Kubernetes 1.38 API Conformance
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 This document records the measured Kubernetes 1.38 API conformance verification
 for `tachyk` and provides instructions for running the official CNCF
 `hydrophone` conformance suite on a bare-metal or Linux VM cluster.
@@ -8,33 +10,184 @@ for `tachyk` and provides instructions for running the official CNCF
 
 | Suite | Command | Result |
 | --- | --- | --- |
-| Rust API Conformance Suite | `cargo test -p tachyk-compat --test conformance_suite` | **18 / 18 passed** (0 failed) |
+| Rust API Conformance Suite (earlier run; current file has 23 tests) | `cargo test -p tachyk-compat --test conformance_suite` | **18 / 18 passed** (0 failed) |
 | Live `tachyk serve` HTTP/1.1 + HTTP/2 Suite | `./scripts/k8s-conformance-live.sh target/debug/tachyk` | **58 / 58 passed** (0 failed) |
-| `tachyk-compat` Full Crate Suite | `cargo test -p tachyk-compat` | **46 / 46 passed** (0 failed) |
+| `tachyk-compat` Crate Suite (earlier run) | `cargo test -p tachyk-compat` | **46 / 46 passed** (0 failed) |
 | Kubernetes Full Cluster E2E, 2026-12-26 | `hydrophone --kubeconfig ... --conformance` | **467 / 467 passed** (0 failed) |
-| Kubernetes Full Cluster E2E, 2026-12-28 (latest complete run) | `hydrophone --kubeconfig ... --conformance` | **394 / 467 passed** (73 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-28 | `hydrophone --kubeconfig ... --conformance` | **394 / 467 passed** (73 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-29 | `hydrophone --kubeconfig ... --conformance` | **463 / 467 passed** (4 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-30 | `hydrophone --kubeconfig ... --conformance` | **465 / 467 passed** (2 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-30 | `hydrophone --kubeconfig ... --conformance` | **461 / 467 passed** (6 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-30 (latest complete run) | `hydrophone --kubeconfig ... --conformance` | **467 / 467 passed** (0 failed) |
 
 ### Recorded full-cluster runs
 
-Both runs used `hydrophone` with `registry.k8s.io/conformance:v1.38.0`
+The recorded runs used `hydrophone` with `registry.k8s.io/conformance:v1.38.0`
 (`--conformance`, 467 `[Conformance]` specs out of 3,303 e2e specs).
 
-| Run | Date (UTC) | Cluster | tachyk build | Passed | Failed |
-| --- | --- | --- | --- | ---: | ---: |
-| Full suite | 2026-12-25 23:08 to 2026-12-26 00:30 | 3-node Scaleway `DEV1-L`, Ubuntu 24.04, VXLAN overlay | v0.4.0 | 467 | 0 |
-| Full suite | 2026-12-28 09:13 to 11:03 | 3-node Hetzner Cloud, Ubuntu 24.04, VXLAN overlay | development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80) | 394 | 73 |
+<!-- conformance-history:start -->
+Recorded runs of `Kubernetes v1.38.0 [Conformance]` with `hydrophone` and `registry.k8s.io/conformance:v1.38.0`.
+This block is generated from [conformance-history.json](conformance-history.json) by
+`cargo xtask conformance-report`; do not edit it by hand.
 
-The 28 December 2026 run is the latest complete run on record. Conformance fixes
+| # | Date (UTC) | Commit | tachyk build | Cluster | Passed | Failed | Skipped | Total |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 2026-12-25 23:08 to 2026-12-26 00:30 | not recorded | v0.4.0 | 3-node Scaleway `DEV1-L`, Ubuntu 24.04, VXLAN overlay | 467 | 0 | 0 | 467 |
+| 2 | 2026-12-28 09:13 to 11:03 | not recorded | development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80) | 3-node Hetzner Cloud, Ubuntu 24.04, VXLAN overlay | 394 | 73 | 0 | 467 |
+| 3 | 2026-12-29 19:59 to 21:39 | [`79d6b15625d2`](https://github.com/tachyk/tachyk/commit/79d6b15625d29da7c3ca42aff97b956141b92da4) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 463 | 4 | 0 | 467 |
+| 4 | 2026-12-29 23:27 to 2026-12-30 01:05 | [`96a3d5cf8bef`](https://github.com/tachyk/tachyk/commit/96a3d5cf8bef9b2af39ea1bd21bf17250d4db194) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 465 | 2 | 0 | 467 |
+| 5 | 2026-12-30 02:00 to 03:57 | [`22bca72a555e`](https://github.com/tachyk/tachyk/commit/22bca72a555e2c839210a12112847148a9f88368) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 461 | 6 | 0 | 467 |
+| 6 | 2026-12-30 10:18 to 11:41 | [`53362dccabcd`](https://github.com/tachyk/tachyk/commit/53362dccabcddc1924bb444618cac11f98c7077c) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 467 | 0 | 0 | 467 |
+
+<details>
+<summary>Run 3: 4 failed spec(s)</summary>
+
+- [It] [sig-apps] Daemon set should rollback without unnecessary restarts [Conformance] [Serial]
+- [It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] should allow server and client pods to establish an mTLS connection [MinimumKubeletVersion:1.37] [Conformance]
+- [It] [sig-node] ImageVolume should succeed with pod and pull policy of Always [LinuxOnly] [MinimumKubeletVersion:1.35] [Conformance]
+- [It] [sig-scheduling] SchedulerPredicates validates that NodeSelector is respected if not matching [Conformance] [Serial]
+
+</details>
+
+<details>
+<summary>Run 4: 2 failed spec(s)</summary>
+
+- [It] [sig-apps] Deployment deployment should support proportional scaling [Conformance]
+- [It] [sig-apps] StatefulSet Basic StatefulSet functionality [StatefulSetBasic] should have a working scale subresource [Conformance]
+
+</details>
+
+<details>
+<summary>Run 5: 6 failed spec(s)</summary>
+
+- [It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] MaxExpirationSeconds validations should issue certificate with default life time (24h) when MaxExpirationSeconds is not set [MinimumKubeletVersion:1.37] [Conformance]
+- [It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] should allow server and client pods to establish an mTLS connection [MinimumKubeletVersion:1.37] [Conformance]
+- [It] [sig-node] Container Lifecycle Hook when create a pod with lifecycle hook should execute poststart http hook properly [Conformance] [NodeConformance]
+- [It] [sig-node] Container Lifecycle Hook when create a pod with lifecycle hook should execute prestop exec hook properly [Conformance] [NodeConformance]
+- [It] [sig-node] Probing container should *not* be restarted with a GRPC liveness probe [Conformance] [NodeConformance]
+- [It] [sig-node] Probing container should *not* be restarted with a tcp:8080 liveness probe [Conformance] [NodeConformance]
+
+</details>
+<!-- conformance-history:end -->
+
+When this history was first published, the 28 December 2026 run was the
+latest complete run on record; the generated table above always ends with the
+latest recorded run. Conformance fixes
 merged later on 28 December 2026 ([PR #82](https://github.com/tachyk/tachyk/pull/82),
 [#85](https://github.com/tachyk/tachyk/pull/85), [#89](https://github.com/tachyk/tachyk/pull/89),
 [#91](https://github.com/tachyk/tachyk/pull/91), [#92](https://github.com/tachyk/tachyk/pull/92),
 [#93](https://github.com/tachyk/tachyk/pull/93), [#94](https://github.com/tachyk/tachyk/pull/94))
 were checked with partial reruns of the failing groups; the partial rerun after
 PR #89 (16:30 to 16:47 UTC) still had 3 failing specs in the Services, DNS and
-preemption groups. No later complete run has been recorded.
+preemption groups. The full run on 29 December 2026 tested commit
+[`79d6b15625d29da7c3ca42aff97b956141b92da4`](https://github.com/tachyk/tachyk/commit/79d6b15625d29da7c3ca42aff97b956141b92da4)
+from 19:59:59 to 21:39:45 UTC. The SHA-256 of the tested binary, verified on all
+three nodes, was
+`7926bf3ce5a3a1b167418a43c74a1ec8ec1df5c6b951d0db4b50de45ddeecec6`.
+
+The full run on 30 December 2026 tested commit
+[`96a3d5cf8bef9b2af39ea1bd21bf17250d4db194`](https://github.com/tachyk/tachyk/commit/96a3d5cf8bef9b2af39ea1bd21bf17250d4db194)
+from 23:27:36 UTC on 29 December 2026 to 01:05:18 UTC on 30 December 2026.
+The SHA-256 of the tested binary, verified on all three nodes, was
+`7a2849c5644a8e2de4370b9a8e276250efa8b66d22887e5eb1a51352a9e0dc7c`.
+
+
+The next full run on 30 December 2026 tested commit
+[`22bca72a555e2c839210a12112847148a9f88368`](https://github.com/tachyk/tachyk/commit/22bca72a555e2c839210a12112847148a9f88368)
+from 02:00:02 to 03:57:19 UTC. The SHA-256 of the tested binary, verified on all
+three nodes, was
+`36e0244f765a813f7bfc0f46f15c9d0e5ea216e4de8a0acd332bac8e29f33c41`.
+The two specs that failed on `96a3d5c` passed in this run. Six other specs failed.
+An isolated rerun of those six on the same binary passed the two Projected
+PodCertificate specs and the two lifecycle hook specs, and failed the tcp:8080
+and GRPC liveness specs.
+
+
+The full run on 30 December 2026 tested commit
+[`53362dccabcddc1924bb444618cac11f98c7077c`](https://github.com/tachyk/tachyk/commit/53362dccabcddc1924bb444618cac11f98c7077c)
+from 10:18:27 to 11:41:41 UTC. The SHA-256 of the tested binary, verified on all
+three nodes, was
+`ad892d8301c417ba80f08df5ab9267827472feb84a9dba4b4c3695278d24606e`.
+All 467 conformance specs passed. This run is on main, not a release, and it is
+not CNCF-certified.
 
 Passing conformance specs is not CNCF certification; tachyk is not a
 CNCF-certified Kubernetes distribution.
+
+## Automated conformance history
+
+The full-cluster history above is maintained by repository tooling instead of
+manual edits.
+
+### Recording a run
+
+`cargo xtask conformance-report` reads the JUnit XML report written by
+`hydrophone` (or by sonobuoy, which stores the same e2e JUnit format) and
+records the result:
+
+```bash
+cargo xtask conformance-report \
+  --junit ./conformance-results/junit_01.xml \
+  --commit "$(git rev-parse HEAD)" \
+  --version "development build" \
+  --date "2026-12-29 10:00 to 12:00" \
+  --infra "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay"
+```
+
+Only test cases whose name contains `[Conformance]` are counted. A spec is
+failed when it has a `<failure>` or `<error>` element, skipped when it has a
+`<skipped>` element, and passed otherwise. The command then:
+
+- appends one record (date, commit, tachyk build, cluster description, passed,
+  failed, skipped, total, and the failed and skipped spec names) to
+  [conformance-history.json](conformance-history.json);
+- regenerates the history block between the `conformance-history` markers and
+  the full-cluster rows of the verification summary in this document, with the
+  failed and skipped spec names of each run in collapsed `<details>` lists.
+
+Recording the same commit, date, and result twice does not add a duplicate.
+`--dry-run` writes previews to `target/conformance-report/` (or `--out-dir`)
+without touching the repository files. `--check` fails when this document and
+the history file disagree, and `cargo xtask check` runs it. `--render`
+regenerates this document from the history file.
+
+### Scheduled runs
+
+The `conformance-history` workflow
+([`.github/workflows/conformance-history.yml`](../.github/workflows/conformance-history.yml))
+runs the full suite once a week (Sunday 03:17 UTC), on every pushed release tag
+(`v*`), and on manual dispatch:
+
+1. It builds `tachyk` from the checked-out commit.
+2. `cargo xtask conformance-lab provision` creates a temporary SSH key and
+   three Hetzner Cloud servers (shared-CPU `cpx32`, Ubuntu 24.04), all labeled
+   `tachyk-conformance=<run id>`.
+3. `cargo xtask conformance-lab run` installs the build, starts one control
+   plane and two workers with the VXLAN overlay, waits for three Ready nodes,
+   checks DNS with a preflight pod, and runs `hydrophone --conformance` with
+   `registry.k8s.io/conformance:v1.38.0`.
+4. `cargo xtask conformance-lab collect` downloads `junit_01.xml`, `e2e.log`,
+   and the hydrophone log, which are uploaded as workflow artifacts.
+5. `cargo xtask conformance-report` records the result. When the result
+   (counts and failed or skipped spec names) differs from the latest recorded
+   run, the workflow pushes a `docs/conformance-history-*` branch and opens a
+   pull request against `main`. When the result is unchanged, no pull request
+   is opened.
+6. `cargo xtask conformance-lab cleanup` always runs, including after failures
+   or cancellation. It deletes every server and SSH key with this run's label
+   through the Hetzner API and fails if any remain.
+
+A manual dispatch with `dry_run` enabled (the default for manual runs) creates
+no servers. It feeds the committed fixture
+`xtask/fixtures/junit_conformance_fixture.xml` through the report command in
+`--dry-run` mode and never opens a pull request.
+
+Required configuration:
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `HCLOUD_TOKEN` | Repository secret | Hetzner Cloud API token with read and write access, used to create and delete the temporary cluster. |
+| `GITHUB_TOKEN` | Built-in token | Pushes the docs branch and opens the pull request. The repository setting "Allow GitHub Actions to create and approve pull requests" must be enabled. |
 
 ## Measured Test Categories
 
@@ -136,7 +289,7 @@ cluster DNS:
 # 1. Start tachyk control plane with the Kubernetes API shim enabled
 tachyk --data-dir /var/lib/tachyk serve \
   --listen 0.0.0.0:7443 \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --scheduler \
   --rbac \
   --k8s-token "<admin-token>=admin"
@@ -158,10 +311,10 @@ hydrophone \
 ls -la ./conformance-results
 ```
 
-## Verified Today vs. Remaining Full-Cluster Requirements
+## API Verification and Full-Cluster Requirements
 
 - **Verified today**: Kubernetes 1.38 API server wire protocol, discovery, OpenAPI v2 & v3, Aggregated Discovery, `as=Table`, `?dryRun=All`, `?fieldValidation=Strict`, list pagination, resource CRUD across core/apps/batch/networking/gateway/admission/certificates/policy/scheduling/coordination/CRDs, all four PATCH media types, SSA `managedFields`, `/status` isolation, optimistic concurrency, watch/resume/bookmarks, RBAC, CEL + webhook admission, Prometheus metrics, and HTTP/2 (`h2c`).
-- **Requires full bare-metal/VM cluster (`hydrophone`)**: Multi-node kubelet pod sandbox execution, OCI image pulling and container lifecycle, CNI pod-to-pod and Service ClusterIP/NodePort data-plane routing, CoreDNS service discovery, CSI volume attachment, and full CNCF `[Conformance]` e2e pod workloads.
+- **Covered by full bare-metal/VM cluster runs (`hydrophone`)**: Multi-node kubelet pod sandbox execution, OCI image pulling and container lifecycle, CNI pod-to-pod and Service ClusterIP/NodePort data-plane routing, CoreDNS service discovery, CSI volume attachment, and full CNCF `[Conformance]` e2e pod workloads. The latest complete run passed all 467 specs; see [Recorded full-cluster runs](#recorded-full-cluster-runs). This is not CNCF certification.
 
 ### Wave 4: K8s 1.38 Wire-Level Client Parity (`kubectl v1.38.0`, `hydrophone v0.8.0`, `e2e.test v1.38.0`)
 - **Kubernetes Protobuf (`application/vnd.kubernetes.protobuf`)**: zero-dependency `k8s\x00` + `runtime.Unknown` request decoder in `crates/tachyk-compat/src/protobuf.rs` covering `ObjectMeta`, `Namespace`, `ServiceAccount`, `Pod`, `ConfigMap`, `Secret`, `Service`, `Node`, RBAC `Role`/`ClusterRole`/`RoleBinding`/`ClusterRoleBinding`, `DeleteOptions`, `Status`, `Eviction`, `TokenRequest`, `Lease`, and `Event`.

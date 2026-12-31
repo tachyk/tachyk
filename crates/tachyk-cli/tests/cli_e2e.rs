@@ -551,6 +551,7 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
                 &format!("127.0.0.1:{}", raft_ports[idx]),
                 "--peers",
                 &peers_arg,
+                "--insecure-raft-plaintext",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -53,11 +53,15 @@ use crate::pod_bridge::{
     reconcile_no_execute_taints, refresh_all_pod_volumes, refresh_namespace_pod_volumes,
     schedule_and_bridge_k8s_pod, schedule_pending_pods, spawn_native_pod_status_projector,
 };
+pub use crate::policy_resources::{
+    DEFAULT_PSA_EXEMPT_NAMESPACES, PodSecurityLevel, probe_user_namespaces_supported,
+};
 use crate::policy_resources::{
     apply_and_validate_limit_ranges, apply_and_validate_pvc_limit_ranges,
-    check_pod_eviction_allowed, check_resource_quota, check_resource_quota_with_existing,
-    reconcile_pdbs_in_namespace, reconcile_resource_quotas, record_pod_disruption,
-    resolve_pod_priority, validate_pod_security_standards,
+    apply_pod_security_defaults, check_pod_eviction_allowed, check_resource_quota,
+    check_resource_quota_with_existing, reconcile_pdbs_in_namespace, reconcile_resource_quotas,
+    record_pod_disruption, resolve_pod_priority, validate_k8s_security_invariants,
+    validate_mountable_secrets, validate_pod_security_standards,
 };
 use crate::protobuf::decode_request_body;
 use crate::resources::{
@@ -69,7 +73,7 @@ use crate::streaming::{
 };
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -89,7 +93,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tachyk_agent::metrics::MetricsRegistry;
 use tachyk_agent::streams::PodLogRegistry;
 use tachyk_net::EndpointRegistry;
-use tachyk_security::{RbacEngine, Verb, extract_cn_from_der};
+use tachyk_security::{RbacEngine, Verb};
 use tachyk_store::{Store, WatchEventKind};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -99,6 +103,23 @@ static UID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const K8S_PREFIX: &str = "k8s/";
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_limited_body(body: Incoming) -> Result<Bytes, (StatusCode, String)> {
+    match Limited::new(body, MAX_REQUEST_BODY_BYTES).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("length limit exceeded") {
+                Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large".to_string(),
+                ))
+            } else {
+                Err((StatusCode::BAD_REQUEST, format!("body read failed: {msg}")))
+            }
+        }
+    }
+}
 const WATCH_BROADCAST_CAPACITY: usize = 4096;
 const WATCH_HISTORY_CAPACITY: usize = 32768;
 const WATCH_CLIENT_CHANNEL_CAPACITY: usize = 512;
@@ -145,6 +166,8 @@ pub struct HttpShimConfig {
     pub bookmark_interval: Duration,
     /// Optional rustls ServerConfig for HTTPS (h2 + http/1.1 via ALPN).
     pub tls_config: Option<Arc<rustls::ServerConfig>>,
+    /// Optional Linux kTLS offload mode for HTTPS/watch connections (always Off in FIPS builds).
+    pub ktls_mode: tachyk_security::KtlsMode,
     /// Optional AuthN + RBAC enforcement. `None` preserves open local dev mode.
     pub auth: Option<HttpAuthConfig>,
     /// Shared pod log ring-buffer registry for `/pods/{name}/log` and `/attach`.
@@ -176,13 +199,25 @@ pub struct HttpShimConfig {
     pub enable_pod_mtls: bool,
     /// Built-in Automatic Node Remediation controller configuration.
     pub node_remediation: crate::node_remediation::NodeRemediationConfig,
+    /// Optional `io_uring` network receive reactor with provided buffer rings.
+    pub io_uring_net: Option<Arc<tachyk_net::io_uring_net::IoUringNetReactor>>,
+    /// Cluster-wide default Pod Security Admission level for namespaces without an explicit label.
+    pub default_pod_security_level: PodSecurityLevel,
+    /// Namespaces exempted from cluster-wide default Pod Security Admission and default user namespaces.
+    pub pod_security_exempt_namespaces: Vec<String>,
+    /// Automatically set `seccompProfile.type = RuntimeDefault` when a pod specifies none.
+    pub default_seccomp_runtime_default: bool,
+    /// Automatically set `hostUsers = false` on non-exempt pods when the kernel supports user namespaces.
+    pub default_user_namespaces: bool,
 }
 
+// nosemgrep: semgrep.blocking.tachyk-no-default-auth-none -- low-level struct default; CLI and Cell entrypoints enforce auth/TLS
 impl Default for HttpShimConfig {
     fn default() -> Self {
         Self {
             bookmark_interval: Duration::from_secs(5),
             tls_config: None,
+            ktls_mode: tachyk_security::KtlsMode::Off,
             auth: None,
             log_registry: PodLogRegistry::new(),
             service_cidr: DEFAULT_SERVICE_CIDR.to_string(),
@@ -198,6 +233,14 @@ impl Default for HttpShimConfig {
             spiffe_ca: None,
             enable_pod_mtls: false,
             node_remediation: crate::node_remediation::NodeRemediationConfig::default(),
+            io_uring_net: None,
+            default_pod_security_level: PodSecurityLevel::Privileged,
+            pod_security_exempt_namespaces: DEFAULT_PSA_EXEMPT_NAMESPACES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            default_seccomp_runtime_default: true,
+            default_user_namespaces: probe_user_namespaces_supported(),
         }
     }
 }
@@ -637,6 +680,190 @@ fn list_apiservice_api_groups(store: &Store) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn convert_apiservice_discovery_resources(
+    group: &str,
+    version: &str,
+    list: &Value,
+) -> Option<Vec<Value>> {
+    let entries = list.get("resources")?.as_array()?;
+    let kind = |entry: &Value| {
+        json!({
+            "group": entry.get("group").and_then(Value::as_str).unwrap_or(group),
+            "version": entry.get("version").and_then(Value::as_str).unwrap_or(version),
+            "kind": entry.get("kind").and_then(Value::as_str).unwrap_or(""),
+        })
+    };
+    let mut resources = Vec::new();
+    for entry in entries {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name.contains('/') {
+            continue;
+        }
+        let mut resource = json!({
+            "resource": name,
+            "responseKind": kind(entry),
+            "scope": if entry.get("namespaced").and_then(Value::as_bool) == Some(true) {
+                "Namespaced"
+            } else {
+                "Cluster"
+            },
+            "verbs": entry.get("verbs").cloned().unwrap_or_else(|| json!([])),
+        });
+        if let Some(singular) = entry
+            .get("singularName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            resource["singularResource"] = json!(singular);
+        }
+        for field in ["shortNames", "categories"] {
+            if let Some(value) = entry.get(field) {
+                resource[field] = value.clone();
+            }
+        }
+        let mut subresources = Vec::new();
+        for sub in entries {
+            if let Some((parent, sub_name)) = sub
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|n| n.split_once('/'))
+                && parent == name
+            {
+                subresources.push(json!({
+                    "subresource": sub_name,
+                    "responseKind": kind(sub),
+                    "verbs": sub.get("verbs").cloned().unwrap_or_else(|| json!([])),
+                }));
+            }
+        }
+        if !subresources.is_empty() {
+            resource["subresources"] = Value::Array(subresources);
+        }
+        resources.push(resource);
+    }
+    Some(resources)
+}
+
+async fn append_apiservice_aggregated_discovery(store: &Arc<Store>, doc: &mut Value) {
+    let groups = list_apiservice_api_groups(store);
+    if groups.is_empty() {
+        return;
+    }
+    let Some(items) = doc.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for group_entry in groups {
+        let Some(group) = group_entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(versions) = group_entry.get("versions").and_then(Value::as_array) else {
+            continue;
+        };
+        for version_entry in versions {
+            let Some(version) = version_entry.get("version").and_then(Value::as_str) else {
+                continue;
+            };
+            let gv = format!("{group}/{version}");
+            if builtin_resource_list(&gv).is_some() {
+                continue;
+            }
+            let existing = items.iter().any(|item| {
+                item["metadata"]["name"].as_str() == Some(group)
+                    && item["versions"]
+                        .as_array()
+                        .is_some_and(|vs| vs.iter().any(|v| v["version"].as_str() == Some(version)))
+            });
+            if existing {
+                continue;
+            }
+            let Some((ns, name, port, ca)) = lookup_apiservice_backend(store, group, version)
+            else {
+                continue;
+            };
+            let key =
+                format!("k8s/apiregistration.k8s.io/v1/apiservices/_cluster/{version}.{group}");
+            let priority = store
+                .get(key.as_bytes())
+                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                .and_then(|o| o["spec"]["versionPriority"].as_i64())
+                .unwrap_or(0);
+            let store = Arc::clone(store);
+            let group = group.to_string();
+            let version = version.to_string();
+            tasks.spawn(async move {
+                let path = format!("/apis/{group}/{version}");
+                let response = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    proxy_apiservice_request(
+                        &store,
+                        &ns,
+                        &name,
+                        port,
+                        ca.as_deref(),
+                        "GET",
+                        &path,
+                        None,
+                        Some("application/json"),
+                        &[],
+                    ),
+                )
+                .await;
+                let resources =
+                    match response {
+                        Ok(Ok((200, _, body))) => serde_json::from_slice::<Value>(&body)
+                            .ok()
+                            .and_then(|list| {
+                                convert_apiservice_discovery_resources(&group, &version, &list)
+                            }),
+                        _ => None,
+                    };
+                (group, version, priority, resources)
+            });
+        }
+    }
+    let mut by_group: std::collections::BTreeMap<String, Vec<(i64, String, Value)>> =
+        std::collections::BTreeMap::new();
+    while let Some(result) = tasks.join_next().await {
+        let Ok((group, version, priority, resources)) = result else {
+            continue;
+        };
+        let freshness = if resources.is_some() {
+            "Current"
+        } else {
+            "Stale"
+        };
+        let entry = json!({
+            "version": version,
+            "freshness": freshness,
+            "resources": resources.unwrap_or_default(),
+        });
+        by_group
+            .entry(group)
+            .or_default()
+            .push((priority, version, entry));
+    }
+    for (group, mut versions) in by_group {
+        versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let versions = versions.into_iter().map(|(_, _, entry)| entry);
+        if let Some(existing) = items
+            .iter_mut()
+            .find(|item| item["metadata"]["name"].as_str() == Some(group.as_str()))
+        {
+            if let Some(vs) = existing.get_mut("versions").and_then(Value::as_array_mut) {
+                vs.extend(versions);
+            }
+        } else {
+            items.push(json!({
+                "metadata": { "name": group },
+                "versions": versions.collect::<Vec<_>>(),
+            }));
+        }
+    }
 }
 
 fn lookup_apiservice_backend(
@@ -1492,6 +1719,8 @@ impl ShimMetrics {
             u8::from(tachyk_agent::metrics::is_serve_seccomp_enforced())
         );
 
+        out.push_str(&tachyk_security::secret_signing::render_secret_memory_metrics());
+
         let self_m = tachyk_agent::metrics::sample_process_self_metrics();
         out.push_str(
             "# HELP tachyk_process_resident_memory_bytes Resident memory size (VmRSS) in bytes.\n",
@@ -1505,6 +1734,8 @@ impl ShimMetrics {
         out.push_str("# HELP tachyk_process_open_fds Number of open file descriptors.\n");
         out.push_str("# TYPE tachyk_process_open_fds gauge\n");
         let _ = writeln!(out, "tachyk_process_open_fds {}", self_m.open_fds);
+
+        out.push_str(&tachyk_net::io_uring_net::render_prometheus_metrics());
 
         let proxy_m = tachyk_net::proxy_forward_metrics();
         out.push_str("# HELP tachyk_proxy_forward_bytes_total Cumulative L4 proxy forwarded bytes by dataplane mode.\n");
@@ -1576,6 +1807,84 @@ impl ShimMetrics {
             out,
             "tachyk_ebpf_lb_backends_active {}",
             lb_m.backends_active
+        );
+        let xdp_m = tachyk_net::xdp_nodeport_global_metrics();
+        out.push_str(
+            "# HELP tachyk_xdp_nodeport_syncs_total Cumulative XDP NodePort map syncs by attachment mode.
+",
+        );
+        out.push_str(
+            "# TYPE tachyk_xdp_nodeport_syncs_total counter
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_syncs_total{{mode=\"native\"}} {}",
+            xdp_m.syncs_native
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_syncs_total{{mode=\"generic\"}} {}",
+            xdp_m.syncs_generic
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_syncs_total{{mode=\"fallback\"}} {}",
+            xdp_m.syncs_fallback
+        );
+        out.push_str("# HELP tachyk_xdp_nodeport_services_active Active NodePort/ClusterIP entries in the XDP service map.
+");
+        out.push_str(
+            "# TYPE tachyk_xdp_nodeport_services_active gauge
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_services_active {}",
+            xdp_m.services_active
+        );
+        out.push_str("# HELP tachyk_xdp_nodeport_backends_active Active healthy backend endpoints in the XDP backend map.
+");
+        out.push_str(
+            "# TYPE tachyk_xdp_nodeport_backends_active gauge
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_backends_active {}",
+            xdp_m.backends_active
+        );
+        out.push_str("# HELP tachyk_xdp_nodeport_packets_total Cumulative packets processed by the XDP NodePort fast path.
+");
+        out.push_str(
+            "# TYPE tachyk_xdp_nodeport_packets_total counter
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_packets_total{{action=\"dnat\"}} {}",
+            xdp_m.packets_dnat
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_packets_total{{action=\"pass\"}} {}",
+            xdp_m.packets_pass
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_packets_total{{action=\"rev_nat\"}} {}",
+            xdp_m.rev_nat_packets
+        );
+        out.push_str("# HELP tachyk_xdp_nodeport_bytes_dnat_total Cumulative bytes DNATed by the XDP NodePort fast path.
+");
+        out.push_str(
+            "# TYPE tachyk_xdp_nodeport_bytes_dnat_total counter
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_bytes_dnat_total {}",
+            xdp_m.bytes_dnat
         );
         let pol_m = tachyk_net::ebpf_policy_global_metrics();
         out.push_str("# HELP tachyk_ebpf_policy_packets_total Cumulative eBPF NetworkPolicy packet verdicts by direction and action.\n");
@@ -1751,6 +2060,7 @@ impl ShimMetrics {
             out.push_str(&crate::audit_stream::render_empty_prometheus_metrics());
         }
         out.push_str(&crate::node_remediation::render_prometheus_metrics());
+        out.push_str(&tachyk_security::render_ktls_prometheus_metrics());
         out
     }
 }
@@ -1992,6 +2302,13 @@ where
                         {
                             schedule_pending_pods(&cron_store, &cron_signer, listen_port);
                         }
+                        if ticks.is_multiple_of(2) {
+                            crate::controllers::cleanup_pods_in_deleted_namespaces(
+                                &cron_store,
+                                &cron_reg,
+                                &ts,
+                            );
+                        }
                         if ticks.is_multiple_of(10) {
                             tick_cronjobs(&cron_store, &cron_reg, &ts);
                             schedule_pending_pods(&cron_store, &cron_signer, listen_port);
@@ -2019,14 +2336,20 @@ where
     );
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
+    let ktls_mode = config.ktls_mode;
     let explicit_tls_acceptor = config.tls_config.as_ref().map(|cfg| {
         let mut srv_cfg = (**cfg).clone();
         if srv_cfg.alpn_protocols.is_empty() {
             srv_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         }
-        TlsAcceptor::from(Arc::new(srv_cfg))
+        let prepared =
+            tachyk_security::prepare_server_config_for_ktls(&Arc::new(srv_cfg), ktls_mode);
+        TlsAcceptor::from(prepared)
     });
-    let auto_tls_acceptor = TlsAcceptor::from(crate::bootstrap::cluster_tls_server_config());
+    let auto_tls_acceptor = TlsAcceptor::from(tachyk_security::prepare_server_config_for_ktls(
+        &crate::bootstrap::cluster_tls_server_config(),
+        ktls_mode,
+    ));
     let net_allocator = ServiceNetworkAllocator::new(&config.service_cidr);
     net_allocator.seed_from_store(&store);
     config
@@ -2061,6 +2384,7 @@ where
                     let st = Arc::clone(&state);
                     let explicit_acc = explicit_tls_acceptor.clone();
                     let auto_acc = auto_tls_acceptor.clone();
+                    let uring_net = st.config.io_uring_net.clone();
                     tokio::spawn(async move {
                         let mut builder = AutoConnBuilder::new(TokioExecutor::new());
                         builder
@@ -2071,26 +2395,45 @@ where
                             .max_concurrent_streams(1024)
                             .max_frame_size(64 * 1024);
                         if let Some(acc) = explicit_acc {
-                            if let Ok(tls_stream) = acc.accept(stream).await {
-                                let peer_subject: Option<Arc<str>> = tls_stream
-                                    .get_ref()
-                                    .1
-                                    .peer_certificates()
-                                    .and_then(|certs| certs.first())
-                                    .and_then(|der| extract_cn_from_der(der.as_ref()))
-                                    .map(Arc::<str>::from);
-                                let peer_ip = peer_ip.clone();
-                                let svc = service_fn(move |req: Request<Incoming>| {
-                                    let st = Arc::clone(&st);
-                                    let peer = peer_subject.clone();
-                                    let ip = peer_ip.clone();
-                                    async move {
-                                        Ok::<_, Infallible>(handle_request(req, st, peer, ip).await)
-                                    }
-                                });
-                                let _ = builder
-                                    .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
-                                    .await;
+                            if uring_net.is_none() || ktls_mode.uses_direct_kernel_socket() {
+                                if let Ok(accepted) = tachyk_security::accept_maybe_ktls(
+                                    &acc,
+                                    stream,
+                                    ktls_mode,
+                                    tachyk_security::KtlsComponent::K8sApi,
+                                ).await {
+                                    let peer_subject: Option<Arc<str>> = accepted.peer_cn.map(Arc::<str>::from);
+                                    let peer_ip = peer_ip.clone();
+                                    let svc = service_fn(move |req: Request<Incoming>| {
+                                        let st = Arc::clone(&st);
+                                        let peer = peer_subject.clone();
+                                        let ip = peer_ip.clone();
+                                        async move { Ok::<_, Infallible>(handle_request(req, st, peer, ip).await) }
+                                    });
+                                    let _ = builder
+                                        .serve_connection_with_upgrades(TokioIo::new(accepted.stream), svc)
+                                        .await;
+                                }
+                            } else {
+                                if let Ok(tls_stream) = acc.accept(tachyk_net::io_uring_net::wrap_optional_tcp_stream(uring_net.as_deref(), stream)).await {
+                                    let peer_subject: Option<Arc<str>> = tls_stream
+                                        .get_ref()
+                                        .1
+                                        .peer_certificates()
+                                        .and_then(|certs| certs.first())
+                                        .and_then(|der| tachyk_security::extract_cn_from_der(der.as_ref()))
+                                        .map(Arc::<str>::from);
+                                    let peer_ip = peer_ip.clone();
+                                    let svc = service_fn(move |req: Request<Incoming>| {
+                                        let st = Arc::clone(&st);
+                                        let peer = peer_subject.clone();
+                                        let ip = peer_ip.clone();
+                                        async move { Ok::<_, Infallible>(handle_request(req, st, peer, ip).await) }
+                                    });
+                                    let _ = builder
+                                        .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
+                                        .await;
+                                }
                             }
                         } else {
                             // Peek the first byte: 0x16 indicates a TLS Handshake record (ClientHello).
@@ -2100,21 +2443,35 @@ where
                                 Ok(1) if peek_buf[0] == 0x16
                             );
                             if is_tls {
-                                if let Ok(tls_stream) = auto_acc.accept(stream).await {
-                                    let peer_ip = peer_ip.clone();
-                                    let svc = service_fn(move |req: Request<Incoming>| {
-                                        let st = Arc::clone(&st);
-                                        let ip = peer_ip.clone();
-                                        async move {
-                                            Ok::<_, Infallible>(handle_request(req, st, None, ip).await)
-                                        }
-                                    });
-                                    let _ = builder
-                                        .serve_connection_with_upgrades(
-                                            TokioIo::new(tls_stream),
-                                            svc,
-                                        )
-                                        .await;
+                                if uring_net.is_none() || ktls_mode.uses_direct_kernel_socket() {
+                                    if let Ok(accepted) = tachyk_security::accept_maybe_ktls(
+                                        &auto_acc,
+                                        stream,
+                                        ktls_mode,
+                                        tachyk_security::KtlsComponent::K8sApi,
+                                    ).await {
+                                        let peer_ip = peer_ip.clone();
+                                        let svc = service_fn(move |req: Request<Incoming>| {
+                                            let st = Arc::clone(&st);
+                                            let ip = peer_ip.clone();
+                                            async move { Ok::<_, Infallible>(handle_request(req, st, None, ip).await) }
+                                        });
+                                        let _ = builder
+                                            .serve_connection_with_upgrades(TokioIo::new(accepted.stream), svc)
+                                            .await;
+                                    }
+                                } else {
+                                    if let Ok(tls_stream) = auto_acc.accept(tachyk_net::io_uring_net::wrap_optional_tcp_stream(uring_net.as_deref(), stream)).await {
+                                        let peer_ip = peer_ip.clone();
+                                        let svc = service_fn(move |req: Request<Incoming>| {
+                                            let st = Arc::clone(&st);
+                                            let ip = peer_ip.clone();
+                                            async move { Ok::<_, Infallible>(handle_request(req, st, None, ip).await) }
+                                        });
+                                        let _ = builder
+                                            .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
+                                            .await;
+                                    }
                                 }
                             } else {
                                 let peer_ip = peer_ip.clone();
@@ -2126,7 +2483,10 @@ where
                                     }
                                 });
                                 let _ = builder
-                                    .serve_connection_with_upgrades(TokioIo::new(stream), svc)
+                                    .serve_connection_with_upgrades(TokioIo::new(tachyk_net::io_uring_net::wrap_optional_tcp_stream(
+                                                uring_net.as_deref(),
+                                                stream,
+                                            )), svc)
                                     .await;
                             }
                         }
@@ -2261,6 +2621,57 @@ fn wants_keep_alive(req: &Request<Incoming>) -> bool {
 struct AuthenticatedIdentity {
     subject: String,
     groups: Vec<String>,
+    /// Kubernetes user UID when the credential carries one (bound service account tokens).
+    uid: String,
+    /// Kubernetes user extra info carried by the credential.
+    extra: BTreeMap<String, Vec<String>>,
+}
+
+/// Extracts the service account UID and bound-object extra info from verified JWT claims,
+/// matching the fields reported by TokenReview.
+fn jwt_user_uid_and_extra(claims: &Value) -> (String, BTreeMap<String, Vec<String>>) {
+    let k8s = claims.get("kubernetes.io");
+    let uid = k8s
+        .and_then(|k| k.get("serviceaccount"))
+        .and_then(|sa| sa.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut extra: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(jti) = claims.get("jti").and_then(Value::as_str)
+        && !jti.is_empty()
+    {
+        extra.insert(
+            "authentication.kubernetes.io/credential-id".to_string(),
+            vec![format!("JTI={jti}")],
+        );
+    }
+    for (obj, name_key, uid_key) in [
+        (
+            "pod",
+            "authentication.kubernetes.io/pod-name",
+            "authentication.kubernetes.io/pod-uid",
+        ),
+        (
+            "node",
+            "authentication.kubernetes.io/node-name",
+            "authentication.kubernetes.io/node-uid",
+        ),
+    ] {
+        if let Some(o) = k8s.and_then(|k| k.get(obj)) {
+            if let Some(n) = o.get("name").and_then(Value::as_str)
+                && !n.is_empty()
+            {
+                extra.insert(name_key.to_string(), vec![n.to_string()]);
+            }
+            if let Some(u) = o.get("uid").and_then(Value::as_str)
+                && !u.is_empty()
+            {
+                extra.insert(uid_key.to_string(), vec![u.to_string()]);
+            }
+        }
+    }
+    (uid, extra)
 }
 
 async fn authenticate_request(
@@ -2282,6 +2693,8 @@ async fn authenticate_request(
             return Some(AuthenticatedIdentity {
                 subject: subj.clone(),
                 groups: vec!["system:authenticated".to_string()],
+                uid: String::new(),
+                extra: BTreeMap::new(),
             });
         }
         if let Ok(claims) = token_signer.verify_jwt(token)
@@ -2297,9 +2710,12 @@ async fn authenticate_request(
                 groups.push("system:serviceaccounts".to_string());
                 groups.push(format!("system:serviceaccounts:{sa_ns}"));
             }
+            let (uid, extra) = jwt_user_uid_and_extra(&claims);
             return Some(AuthenticatedIdentity {
                 subject: sub.to_string(),
                 groups,
+                uid,
+                extra,
             });
         }
         if let Some(oidc) = auth.oidc.as_ref()
@@ -2312,6 +2728,8 @@ async fn authenticate_request(
             return Some(AuthenticatedIdentity {
                 subject: id.username,
                 groups,
+                uid: String::new(),
+                extra: BTreeMap::new(),
             });
         }
         return None;
@@ -2322,6 +2740,8 @@ async fn authenticate_request(
         return Some(AuthenticatedIdentity {
             subject: cn.to_string(),
             groups: vec!["system:authenticated".to_string()],
+            uid: String::new(),
+            extra: BTreeMap::new(),
         });
     }
     if auth.trust_remote_user
@@ -2346,6 +2766,8 @@ async fn authenticate_request(
         return Some(AuthenticatedIdentity {
             subject: user.to_string(),
             groups,
+            uid: String::new(),
+            extra: BTreeMap::new(),
         });
     }
     None
@@ -2929,11 +3351,45 @@ fn classify_resource_label(path: &str) -> &'static str {
 async fn handle_node_health_and_remediation_request(
     req: Request<Incoming>,
     state: &Arc<ShimState>,
+    peer_subject: Option<&str>,
     method: &Method,
     path: &str,
     version: Version,
     keep_alive: bool,
 ) -> Response<ShimBody> {
+    if let Some(auth) = state.config.auth.as_ref() {
+        let Some(identity) =
+            authenticate_request(&req, auth, &state.token_signer, peer_subject).await
+        else {
+            let err = k8s_status_error(
+                401,
+                "Unauthorized",
+                "Unauthorized: missing or invalid credentials",
+            );
+            return json_value_response(StatusCode::UNAUTHORIZED, &err, version, keep_alive);
+        };
+        if let Some(verb) = map_http_verb(method, path != "/tachyk/v1/node-health", false)
+            && !auth.rbac.authorize_identity(
+                &identity.subject,
+                &identity.groups,
+                verb,
+                "nodes/",
+                None,
+            )
+        {
+            let err = k8s_status_error(
+                403,
+                "Forbidden",
+                &format!(
+                    "node-health/remediation is forbidden: User \"{}\" cannot {} resource \"nodes\"",
+                    identity.subject,
+                    verb.as_str()
+                ),
+            );
+            return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+        }
+    }
+
     if *method == Method::GET && path == "/tachyk/v1/node-health" {
         let reports = crate::node_remediation::list_node_health_reports(&state.store);
         let body = json!({
@@ -3008,6 +3464,7 @@ async fn handle_node_health_and_remediation_request(
             "config": state.config.node_remediation,
             "nodes": states,
             "audit": audit,
+            "brake": crate::node_remediation::load_brake_state(&state.store),
         });
         return json_value_response(StatusCode::OK, &body, version, keep_alive);
     }
@@ -3228,6 +3685,57 @@ async fn handle_wg_mesh_request(
     }
 }
 
+/// Returns the first impersonated UID or extra attribute that the caller may not impersonate.
+fn denied_impersonation_attribute(
+    headers: &hyper::HeaderMap,
+    mut allowed: impl FnMut(&str, &str) -> bool,
+) -> Option<String> {
+    for value in headers.get_all("impersonate-uid") {
+        match value.to_str().map(str::trim) {
+            Ok("") => {}
+            Ok(uid) if allowed("uids", uid) => {}
+            _ => return Some("uids".to_string()),
+        }
+    }
+    for (name, value) in headers {
+        let Some(key) = name.as_str().strip_prefix("impersonate-extra-") else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let resource = format!("userextras/{key}");
+        match value.to_str() {
+            Ok(v) if allowed(&resource, v) => {}
+            _ => return Some(resource),
+        }
+    }
+    None
+}
+
+/// Builds the admission userInfo from the authenticated (or impersonated) caller resolved
+/// earlier in request dispatch. When authentication is disabled, dispatch records the local
+/// operator identity; an empty subject is reported as anonymous rather than as an administrator.
+fn admission_caller_user_info(
+    caller_subject: &str,
+    caller_groups: &[String],
+    caller_uid: &str,
+    caller_extra: &BTreeMap<String, Vec<String>>,
+) -> crate::admission::AdmissionUserInfo {
+    let subject = caller_subject.trim();
+    if subject.is_empty() {
+        return crate::admission::AdmissionUserInfo::default();
+    }
+    let mut groups: Vec<String> = caller_groups.to_vec();
+    if subject != "system:anonymous" && !groups.iter().any(|g| g == "system:authenticated") {
+        groups.push("system:authenticated".to_string());
+    }
+    let mut info = crate::admission::AdmissionUserInfo::new(subject.to_string(), groups);
+    info.uid = caller_uid.trim().to_string();
+    info.extra = caller_extra.clone();
+    info
+}
+
 async fn dispatch_request(
     req: Request<Incoming>,
     state: Arc<ShimState>,
@@ -3253,7 +3761,13 @@ async fn dispatch_request(
     // Built-in Node Problem Detector & Automatic Node Remediation API
     if path.starts_with("/tachyk/v1/node-health") || path.starts_with("/tachyk/v1/remediation") {
         return handle_node_health_and_remediation_request(
-            req, &state, &method, &path, version, keep_alive,
+            req,
+            &state,
+            peer_subject.as_deref(),
+            &method,
+            &path,
+            version,
+            keep_alive,
         )
         .await;
     }
@@ -3277,6 +3791,50 @@ async fn dispatch_request(
     if method == Method::GET {
         match path.as_str() {
             "/metrics" => {
+                if let Some(auth) = state.config.auth.as_ref() {
+                    let Some(identity) = authenticate_request(
+                        &req,
+                        auth,
+                        &state.token_signer,
+                        peer_subject.as_deref(),
+                    )
+                    .await
+                    else {
+                        let err = k8s_status_error(
+                            401,
+                            "Unauthorized",
+                            "Unauthorized: missing or invalid credentials",
+                        );
+                        return json_value_response(
+                            StatusCode::UNAUTHORIZED,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    };
+                    if !auth.rbac.authorize_identity(
+                        &identity.subject,
+                        &identity.groups,
+                        Verb::Get,
+                        "metrics",
+                        None,
+                    ) {
+                        let err = k8s_status_error(
+                            403,
+                            "Forbidden",
+                            &format!(
+                                "metrics is forbidden: User \"{}\" cannot get \"/metrics\"",
+                                identity.subject
+                            ),
+                        );
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                }
                 let body = state.metrics.render_prometheus(
                     &state.store,
                     &state.watch_hub,
@@ -3366,7 +3924,8 @@ async fn dispatch_request(
             }
             "/apis" => {
                 if let Some((ver, ct)) = negotiate_aggregated_discovery(accept_header.as_deref()) {
-                    let v = build_aggregated_discovery_apis(&state.crds, ver);
+                    let mut v = build_aggregated_discovery_apis(&state.crds, ver);
+                    append_apiservice_aggregated_discovery(&state.store, &mut v).await;
                     return json_value_response_with_content_type(
                         StatusCode::OK,
                         ct,
@@ -3419,8 +3978,28 @@ async fn dispatch_request(
                     }
                     return resp;
                 }
-                let mut resp =
-                    json_bytes_response(StatusCode::OK, Bytes::from(bytes), version, keep_alive);
+                // client-go discovery (and Argo CD) asks for the protobuf form and fails with
+                // "proto: cannot parse invalid wire-format data" when it receives JSON.
+                let wants_protobuf = req
+                    .headers()
+                    .get("accept")
+                    .and_then(|h| h.to_str().ok())
+                    .is_some_and(crate::openapi_protobuf::accepts_openapi_protobuf);
+                let mut resp = if wants_protobuf {
+                    let pb = crate::openapi_protobuf::encode_openapi_v2_protobuf(&v);
+                    let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(pb))));
+                    *resp.status_mut() = StatusCode::OK;
+                    *resp.version_mut() = version;
+                    resp.headers_mut().insert(
+                        "content-type",
+                        HeaderValue::from_static(
+                            crate::openapi_protobuf::OPENAPI_PROTOBUF_CONTENT_TYPE,
+                        ),
+                    );
+                    resp
+                } else {
+                    json_bytes_response(StatusCode::OK, Bytes::from(bytes), version, keep_alive)
+                };
                 if let Ok(hv) = HeaderValue::from_str(&etag) {
                     resp.headers_mut().insert("etag", hv);
                 }
@@ -3504,10 +4083,19 @@ async fn dispatch_request(
                     .path_and_query()
                     .map(|pq| pq.as_str().to_string())
                     .unwrap_or_else(|| path.clone());
-                let body_bytes = match req.into_body().collect().await {
-                    Ok(c) => c.to_bytes(),
-                    Err(e) => {
-                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                let body_bytes = match read_limited_body(req.into_body()).await {
+                    Ok(b) => b,
+                    Err((StatusCode::PAYLOAD_TOO_LARGE, msg)) => {
+                        let err = k8s_status_error(413, "RequestEntityTooLarge", &msg);
+                        return json_value_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    Err((_, msg)) => {
+                        let err = k8s_status_error(400, "BadRequest", &msg);
                         return json_value_response(
                             StatusCode::BAD_REQUEST,
                             &err,
@@ -3568,6 +4156,17 @@ async fn dispatch_request(
         );
         return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
     };
+    if !meta.namespaced && route.namespace.is_some() {
+        let err = k8s_status_error(
+            404,
+            "NotFound",
+            &format!(
+                "cluster-scoped resource {}/{} cannot be accessed via a namespaced path",
+                route.group, route.plural
+            ),
+        );
+        return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+    }
 
     let is_watch =
         method == Method::GET && query.get("watch").is_some_and(|w| w == "true" || w == "1");
@@ -3575,23 +4174,50 @@ async fn dispatch_request(
     // Optional AuthN + RBAC enforcement on Kubernetes resource endpoints.
     let mut caller_subject = String::from("admin");
     let mut caller_groups: Vec<String> = Vec::new();
-    if let Some(imp_user) = req
+    let mut caller_uid = String::new();
+    let mut caller_extra: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let requested_imp_user = req
         .headers()
         .get("impersonate-user")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let requested_imp_groups: Vec<String> = req
+        .headers()
+        .get_all("impersonate-group")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if state.config.auth.is_none()
+        && let Some(imp_user) = requested_imp_user.clone()
     {
-        caller_subject = imp_user.to_string();
-        let imp_groups: Vec<String> = req
-            .headers()
-            .get_all("impersonate-group")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        caller_subject = imp_user;
+        let imp_groups = requested_imp_groups.clone();
         caller_groups = imp_groups.clone();
+        caller_uid = req
+            .headers()
+            .get("impersonate-uid")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        for (name, value) in req.headers() {
+            let Some(key) = name.as_str().strip_prefix("impersonate-extra-") else {
+                continue;
+            };
+            if key.is_empty() {
+                continue;
+            }
+            if let Ok(v) = value.to_str() {
+                caller_extra
+                    .entry(key.to_string())
+                    .or_default()
+                    .push(v.to_string());
+            }
+        }
         if let Some(verb) = map_http_verb(&method, route.name.is_some(), is_watch) {
             let rbac_ns = if meta.namespaced {
                 route.namespace
@@ -3662,6 +4288,94 @@ async fn dispatch_request(
         };
         caller_subject = identity.subject;
         caller_groups = identity.groups;
+        caller_uid = identity.uid;
+        caller_extra = identity.extra;
+        if let Some(imp_user) = requested_imp_user {
+            let is_cluster_admin =
+                caller_subject == "admin" || caller_groups.iter().any(|g| g == "system:masters");
+            let can_imp_user = is_cluster_admin
+                || evaluate_k8s_rbac_from_store(
+                    &state.store,
+                    &caller_subject,
+                    &caller_groups,
+                    "",
+                    "users",
+                    "impersonate",
+                    None,
+                    &imp_user,
+                );
+            let can_imp_groups = is_cluster_admin
+                || requested_imp_groups.iter().all(|g| {
+                    evaluate_k8s_rbac_from_store(
+                        &state.store,
+                        &caller_subject,
+                        &caller_groups,
+                        "",
+                        "groups",
+                        "impersonate",
+                        None,
+                        g,
+                    )
+                });
+            if !can_imp_user || !can_imp_groups {
+                let err = k8s_status_error(
+                    403,
+                    "Forbidden",
+                    &format!(
+                        "users \"{imp_user}\" is forbidden: User \"{caller_subject}\" cannot impersonate resource \"users\" in API group \"\" at the cluster scope"
+                    ),
+                );
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+            }
+            if !is_cluster_admin
+                && let Some(denied) =
+                    denied_impersonation_attribute(req.headers(), |resource, name| {
+                        evaluate_k8s_rbac_from_store(
+                            &state.store,
+                            &caller_subject,
+                            &caller_groups,
+                            "authentication.k8s.io",
+                            resource,
+                            "impersonate",
+                            None,
+                            name,
+                        )
+                    })
+            {
+                let err = k8s_status_error(
+                    403,
+                    "Forbidden",
+                    &format!(
+                        "{caller_subject} is forbidden: cannot impersonate resource \"{denied}\" in API group \"authentication.k8s.io\" at the cluster scope"
+                    ),
+                );
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+            }
+            caller_subject = imp_user;
+            caller_groups = requested_imp_groups;
+            caller_uid = req
+                .headers()
+                .get("impersonate-uid")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            caller_extra = BTreeMap::new();
+            for (name, value) in req.headers() {
+                let Some(key) = name.as_str().strip_prefix("impersonate-extra-") else {
+                    continue;
+                };
+                if key.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = value.to_str() {
+                    caller_extra
+                        .entry(key.to_string())
+                        .or_default()
+                        .push(v.to_string());
+                }
+            }
+        }
         if let Some(verb) = map_http_verb(&method, route.name.is_some(), is_watch) {
             let rbac_ns = if meta.namespaced {
                 route.namespace
@@ -3865,6 +4579,12 @@ async fn dispatch_request(
                         opts
                     },
                     old_object: None,
+                    user_info: admission_caller_user_info(
+                        &caller_subject,
+                        &caller_groups,
+                        &caller_uid,
+                        &caller_extra,
+                    ),
                 };
                 if let AdmissionDecision::Deny {
                     message,
@@ -3898,26 +4618,20 @@ async fn dispatch_request(
 
     let raw_query = req.uri().query().map(str::to_string);
 
-    // Collect request body (bounded to MAX_REQUEST_BODY_BYTES).
-    let body_bytes = match req.into_body().collect().await {
-        Ok(collected) => {
-            let b = collected.to_bytes();
-            if b.len() > MAX_REQUEST_BODY_BYTES {
-                let err = k8s_status_error(413, "RequestEntityTooLarge", "request body too large");
-                return json_value_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    &err,
-                    version,
-                    keep_alive,
-                );
-            }
+    // Collect request body using a streaming limit (bounded to MAX_REQUEST_BODY_BYTES).
+    let body_bytes = match read_limited_body(req.into_body()).await {
+        Ok(b) => {
             if let Some(slot) = audit_req_body {
                 *slot = Some(b.clone());
             }
             b
         }
-        Err(e) => {
-            let err = k8s_status_error(400, "BadRequest", &e.to_string());
+        Err((StatusCode::PAYLOAD_TOO_LARGE, msg)) => {
+            let err = k8s_status_error(413, "RequestEntityTooLarge", &msg);
+            return json_value_response(StatusCode::PAYLOAD_TOO_LARGE, &err, version, keep_alive);
+        }
+        Err((_, msg)) => {
+            let err = k8s_status_error(400, "BadRequest", &msg);
             return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
         }
     };
@@ -4168,6 +4882,40 @@ async fn dispatch_request(
                                 Value::Array(eph_statuses),
                             );
                         }
+                    }
+                    if let Err(msg) = validate_pod_security_standards(
+                        store,
+                        ns,
+                        &pod_obj,
+                        state.config.multi_tenancy_isolation,
+                        state.config.default_pod_security_level,
+                        &state.config.pod_security_exempt_namespaces,
+                    ) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    if let Err(msg) = validate_mountable_secrets(store, ns, &pod_obj) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    if let Err((code, msg)) =
+                        validate_k8s_security_invariants("v1", "pods", &pod_obj)
+                    {
+                        let status =
+                            StatusCode::from_u16(code).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+                        let reason = if code == 403 { "Forbidden" } else { "Invalid" };
+                        let err = k8s_status_error(code, reason, &msg);
+                        return json_value_response(status, &err, version, keep_alive);
                     }
                     crate::pod_bridge::sync_ephemeral_container_specs(
                         &state.store,
@@ -5564,8 +6312,13 @@ async fn dispatch_request(
             };
 
             if wants_table {
-                let table =
-                    build_table_response(page, list_rv, next_continue.as_deref(), remaining_count);
+                let table = build_table_response(
+                    Some(&meta.kind),
+                    page,
+                    list_rv,
+                    next_continue.as_deref(),
+                    remaining_count,
+                );
                 return json_value_response(StatusCode::OK, &table, version, keep_alive);
             }
 
@@ -5653,8 +6406,13 @@ async fn dispatch_request(
                             apply_schema_defaults(&mut obj, schema);
                         }
                         if accepts_table(accept_header.as_deref()) {
-                            let table =
-                                build_table_response(&[obj], store.status().revision, None, None);
+                            let table = build_table_response(
+                                Some(&meta.kind),
+                                &[obj],
+                                store.status().revision,
+                                None,
+                                None,
+                            );
                             return json_value_response(
                                 StatusCode::OK,
                                 &table,
@@ -5670,8 +6428,13 @@ async fn dispatch_request(
                         if let Some(ref schema) = crd_read_schema {
                             apply_schema_defaults(&mut obj, schema);
                         }
-                        let table =
-                            build_table_response(&[obj], store.status().revision, None, None);
+                        let table = build_table_response(
+                            Some(&meta.kind),
+                            &[obj],
+                            store.status().revision,
+                            None,
+                            None,
+                        );
                         return json_value_response(StatusCode::OK, &table, version, keep_alive);
                     }
                     if (crd_read_schema.is_some() || crd_version_override.is_some())
@@ -5984,6 +6747,12 @@ async fn dispatch_request(
                 name: name.clone(),
                 object: obj,
                 old_object: None,
+                user_info: admission_caller_user_info(
+                    &caller_subject,
+                    &caller_groups,
+                    &caller_uid,
+                    &caller_extra,
+                ),
             };
             obj = match state
                 .admission
@@ -6044,13 +6813,30 @@ async fn dispatch_request(
                     let err = k8s_status_error(403, "Forbidden", &msg);
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
+                if let Some(ns_name) = ns {
+                    apply_pod_security_defaults(
+                        &mut obj,
+                        ns_name,
+                        state.config.default_seccomp_runtime_default,
+                        state.config.default_user_namespaces,
+                        &state.config.pod_security_exempt_namespaces,
+                    );
+                }
                 if let Some(ns_name) = ns
                     && let Err(msg) = validate_pod_security_standards(
                         store,
                         ns_name,
                         &obj,
                         state.config.multi_tenancy_isolation,
+                        state.config.default_pod_security_level,
+                        &state.config.pod_security_exempt_namespaces,
                     )
+                {
+                    let err = k8s_status_error(403, "Forbidden", &msg);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
+                if let Some(ns_name) = ns
+                    && let Err(msg) = validate_mountable_secrets(store, ns_name, &obj)
                 {
                     let err = k8s_status_error(403, "Forbidden", &msg);
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
@@ -6070,6 +6856,14 @@ async fn dispatch_request(
                         stm.insert("qosClass".to_string(), Value::String(qos.to_string()));
                     }
                 }
+            }
+            if let Err((code, msg)) =
+                validate_k8s_security_invariants(&route.group, route.plural, &obj)
+            {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+                let reason = if code == 403 { "Forbidden" } else { "Invalid" };
+                let err = k8s_status_error(code, reason, &msg);
+                return json_value_response(status, &err, version, keep_alive);
             }
             if route.group == "v1"
                 && route.plural == "persistentvolumeclaims"
@@ -6523,12 +7317,30 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "pods" {
                 apply_pod_container_defaults(&mut obj);
                 if let Some(ns_name) = ns {
+                    apply_pod_security_defaults(
+                        &mut obj,
+                        ns_name,
+                        state.config.default_seccomp_runtime_default,
+                        state.config.default_user_namespaces,
+                        &state.config.pod_security_exempt_namespaces,
+                    );
                     if let Err(msg) = validate_pod_security_standards(
                         store,
                         ns_name,
                         &obj,
                         state.config.multi_tenancy_isolation,
+                        state.config.default_pod_security_level,
+                        &state.config.pod_security_exempt_namespaces,
                     ) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    if let Err(msg) = validate_mountable_secrets(store, ns_name, &obj) {
                         let err = k8s_status_error(403, "Forbidden", &msg);
                         return json_value_response(
                             StatusCode::FORBIDDEN,
@@ -6547,6 +7359,14 @@ async fn dispatch_request(
                         );
                     }
                 }
+            }
+            if let Err((code, msg)) =
+                validate_k8s_security_invariants(&route.group, route.plural, &obj)
+            {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+                let reason = if code == 403 { "Forbidden" } else { "Invalid" };
+                let err = k8s_status_error(code, reason, &msg);
+                return json_value_response(status, &err, version, keep_alive);
             }
             if route.group == "v1"
                 && route.plural == "persistentvolumeclaims"
@@ -6586,6 +7406,12 @@ async fn dispatch_request(
                 name: name.to_string(),
                 object: obj,
                 old_object: old_obj,
+                user_info: admission_caller_user_info(
+                    &caller_subject,
+                    &caller_groups,
+                    &caller_uid,
+                    &caller_extra,
+                ),
             };
             obj = match state
                 .admission
@@ -6897,12 +7723,30 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "pods" {
                 apply_pod_container_defaults(&mut obj);
                 if let Some(ns_name) = ns {
+                    apply_pod_security_defaults(
+                        &mut obj,
+                        ns_name,
+                        state.config.default_seccomp_runtime_default,
+                        state.config.default_user_namespaces,
+                        &state.config.pod_security_exempt_namespaces,
+                    );
                     if let Err(msg) = validate_pod_security_standards(
                         store,
                         ns_name,
                         &obj,
                         state.config.multi_tenancy_isolation,
+                        state.config.default_pod_security_level,
+                        &state.config.pod_security_exempt_namespaces,
                     ) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    if let Err(msg) = validate_mountable_secrets(store, ns_name, &obj) {
                         let err = k8s_status_error(403, "Forbidden", &msg);
                         return json_value_response(
                             StatusCode::FORBIDDEN,
@@ -6921,6 +7765,14 @@ async fn dispatch_request(
                         );
                     }
                 }
+            }
+            if let Err((code, msg)) =
+                validate_k8s_security_invariants(&route.group, route.plural, &obj)
+            {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+                let reason = if code == 403 { "Forbidden" } else { "Invalid" };
+                let err = k8s_status_error(code, reason, &msg);
+                return json_value_response(status, &err, version, keep_alive);
             }
             if route.group == "v1"
                 && route.plural == "persistentvolumeclaims"
@@ -6998,6 +7850,12 @@ async fn dispatch_request(
                 name: name.to_string(),
                 object: obj,
                 old_object: old_obj,
+                user_info: admission_caller_user_info(
+                    &caller_subject,
+                    &caller_groups,
+                    &caller_uid,
+                    &caller_extra,
+                ),
             };
             obj = match state
                 .admission
@@ -7258,6 +8116,12 @@ async fn dispatch_request(
                 name: name.to_string(),
                 object: Value::Null,
                 old_object: Some(obj.clone()),
+                user_info: admission_caller_user_info(
+                    &caller_subject,
+                    &caller_groups,
+                    &caller_uid,
+                    &caller_extra,
+                ),
             };
             if let AdmissionDecision::Deny {
                 message,
@@ -7292,6 +8156,10 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "namespaces" {
                 set_deletion_timestamp(&mut obj, &ts);
                 set_namespace_phase(&mut obj, "Terminating");
+                let terminating = serde_json::to_vec(&obj).unwrap_or_default();
+                if let Err(err) = store.put(key.as_bytes().to_vec(), terminating) {
+                    return store_write_error_response(&err, version, keep_alive);
+                }
                 let remaining =
                     purge_namespace_resources(store, &state.crds, &state.admission, name, &ts);
                 if remaining == 0 {
@@ -7574,6 +8442,10 @@ async fn dispatch_request(
                 if route.group == "v1" && route.plural == "namespaces" {
                     set_deletion_timestamp(&mut obj, &ts);
                     set_namespace_phase(&mut obj, "Terminating");
+                    let terminating = serde_json::to_vec(&obj).unwrap_or_default();
+                    if let Err(err) = store.put(entry.key.clone(), terminating) {
+                        return store_write_error_response(&err, version, keep_alive);
+                    }
                     let remaining = purge_namespace_resources(
                         store,
                         &state.crds,
@@ -8833,6 +9705,12 @@ fn start_watch_stream(
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
+                // The client went away. Without this branch a watch that filters
+                // out every event (and did not ask for bookmarks) never tries to
+                // send, so its task and subscription stay alive forever.
+                () = tx.closed() => {
+                    break;
+                }
                 _ = ticker.tick(), if allow_bookmarks => {
                     if last_sent_rev > 0 {
                         let bm = build_bookmark_frame(&meta, last_sent_rev);
@@ -9377,6 +10255,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watch_task_ends_when_client_disconnects_without_bookmarks() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener_with_config(
+                listener,
+                store,
+                HttpShimConfig::default(),
+                async {
+                    let _ = rx.await;
+                },
+            )
+            .await;
+        });
+
+        // Watch pods without bookmarks, then disconnect before any pod event.
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        client
+            .write_all(
+                b"GET /api/v1/pods?watch=true HTTP/1.1
+Host: localhost
+
+",
+            )
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 1024];
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await;
+        let (_, metrics) = http_req(addr, "GET", "/metrics", None).await;
+        assert!(
+            metrics.contains("tachyk_watch_active_streams 1"),
+            "{metrics}"
+        );
+        drop(client);
+
+        // Only unrelated writes happen afterwards, so the watch never sends a frame.
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(r#"{"metadata":{"name":"unrelated"},"data":{"k":"1"}}"#),
+        )
+        .await;
+        assert_eq!(c, 201);
+
+        let mut released = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (_, metrics) = http_req(addr, "GET", "/metrics", None).await;
+            if metrics.contains("tachyk_watch_active_streams 0") {
+                released = true;
+                break;
+            }
+        }
+        assert!(released, "disconnected watch stream was not released");
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
     async fn k8s_http_shim_watch_fanout_resource_version_resume_and_bookmarks() {
         let tmp = TempDir::new().unwrap();
         let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
@@ -9622,6 +10564,7 @@ mod tests {
         tokens.insert("tok-alice".to_string(), "alice".to_string());
 
         let cfg = HttpShimConfig {
+            // nosemgrep: semgrep.blocking.tachyk-no-trust-remote-user-default -- unit test explicitly exercising opt-in proxy header auth
             auth: Some(HttpAuthConfig {
                 rbac,
                 bearer_tokens: tokens,
@@ -13851,6 +14794,155 @@ Connection: close
     }
 
     #[tokio::test]
+    async fn preemption_reprieves_lower_priority_pod_that_does_not_free_extended_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let node = r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"preempt-node-1"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"4","memory":"8Gi","pods":"110","scheduling.k8s.io/foo":"1"},"capacity":{"cpu":"4","memory":"8Gi","pods":"110","scheduling.k8s.io/foo":"1"}}}"#;
+        let (st_n, body_n) = http_req(addr, "POST", "/api/v1/nodes", Some(node)).await;
+        assert_eq!(st_n, 201, "{body_n}");
+
+        let pc_low = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"reprieve-low"},"value":1}"#;
+        let pc_high = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"reprieve-high"},"value":1000}"#;
+        let (st_pl, body_pl) = http_req(
+            addr,
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            Some(pc_low),
+        )
+        .await;
+        let (st_ph, body_ph) = http_req(
+            addr,
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            Some(pc_high),
+        )
+        .await;
+        assert_eq!(st_pl, 201, "{body_pl}");
+        assert_eq!(st_ph, 201, "{body_ph}");
+
+        let (st_ns, body_ns) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"outside-preemption"}}"#),
+        )
+        .await;
+        assert_eq!(st_ns, 201, "{body_ns}");
+
+        // Default priority 0, no extended resource. Lower than the victim (priority 1).
+        let bystander = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"bystander-pod"},"spec":{"containers":[{"name":"c","image":"busybox:1.36"}]}}"#;
+        let (st_b, body_b) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/outside-preemption/pods",
+            Some(bystander),
+        )
+        .await;
+        assert_eq!(st_b, 201, "{body_b}");
+        let (_, get_b) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/outside-preemption/pods/bystander-pod",
+            None,
+        )
+        .await;
+        let b_val: Value = serde_json::from_str(&get_b).unwrap();
+        assert_eq!(b_val["spec"]["nodeName"], "preempt-node-1", "{get_b}");
+
+        let victim = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"victim-pod","finalizers":["example.com/hold"]},"spec":{"priorityClassName":"reprieve-low","containers":[{"name":"c","image":"busybox:1.36","resources":{"requests":{"scheduling.k8s.io/foo":"1"},"limits":{"scheduling.k8s.io/foo":"1"}}}]}}"#;
+        let (st_v, body_v) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(victim),
+        )
+        .await;
+        assert_eq!(st_v, 201, "{body_v}");
+        let (_, get_v) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/victim-pod",
+            None,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&get_v).unwrap()["spec"]["nodeName"],
+            "preempt-node-1",
+            "{get_v}"
+        );
+
+        let preemptor = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"preemptor-pod"},"spec":{"priorityClassName":"reprieve-high","containers":[{"name":"c","image":"busybox:1.36","resources":{"requests":{"scheduling.k8s.io/foo":"1"},"limits":{"scheduling.k8s.io/foo":"1"}}}]}}"#;
+        let (st_pr, body_pr) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(preemptor),
+        )
+        .await;
+        assert_eq!(st_pr, 201, "{body_pr}");
+
+        let (st_b2, get_b2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/outside-preemption/pods/bystander-pod",
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_b2, 200,
+            "bystander outside the test namespace was deleted: {get_b2}"
+        );
+        let b2: Value = serde_json::from_str(&get_b2).unwrap();
+        let disrupted = b2["status"]["conditions"]
+            .as_array()
+            .map(|conds| {
+                conds.iter().any(|c| {
+                    c["type"] == "DisruptionTarget" && c["reason"] == "PreemptionByScheduler"
+                })
+            })
+            .unwrap_or(false);
+        assert!(
+            !disrupted,
+            "bystander that does not hold the extended resource was preempted: {get_b2}"
+        );
+
+        let (_, get_v2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/victim-pod",
+            None,
+        )
+        .await;
+        let v2: Value = serde_json::from_str(&get_v2).unwrap();
+        assert!(
+            v2["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| {
+                    c["type"] == "DisruptionTarget"
+                        && c["status"] == "True"
+                        && c["reason"] == "PreemptionByScheduler"
+                }),
+            "expected the extended-resource victim to be preempted: {v2}"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
     async fn multi_version_crd_shares_storage_and_cross_version_watch() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
@@ -14630,6 +15722,159 @@ Connection: close
 
         let _ = tx.send(());
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn aggregated_discovery_includes_apiservice_backend_resources() {
+        use base64::Engine as _;
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let bundle = tachyk_security::generate_cluster_tls_bundle(&[]).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(bundle.server_config);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = backend.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    assert!(text.starts_with("GET /apis/wardle.example.com/v1alpha1 HTTP/1.1"));
+                    assert!(text.contains("Accept: application/json"));
+                    let body = json!({
+                        "kind": "APIResourceList",
+                        "apiVersion": "v1",
+                        "groupVersion": "wardle.example.com/v1alpha1",
+                        "resources": [
+                            {"name":"flunders","singularName":"flunder","namespaced":true,
+                             "kind":"Flunder","verbs":["get","list","create"],"shortNames":["fl"]},
+                            {"name":"flunders/status","namespaced":true,
+                             "kind":"Flunder","verbs":["get","update"]}
+                        ]
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(response.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let server_store = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, server_store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+        http_req(addr, "GET", "/version", None).await;
+        let ca = base64::engine::general_purpose::STANDARD.encode(bundle.ca_cert_pem.as_bytes());
+        let put = |key: &str, value: Value| {
+            store
+                .put(key.as_bytes().to_vec(), serde_json::to_vec(&value).unwrap())
+                .unwrap();
+        };
+        put(
+            "k8s/v1/services/default/kubernetes",
+            json!({
+                "apiVersion":"v1","kind":"Service",
+                "metadata":{"name":"kubernetes","namespace":"default"},
+                "spec":{"ports":[{"port":443,"targetPort":backend_port}]}
+            }),
+        );
+        put(
+            "k8s/v1/endpoints/default/kubernetes",
+            json!({
+                "apiVersion":"v1","kind":"Endpoints",
+                "metadata":{"name":"kubernetes","namespace":"default"},
+                "subsets":[{"addresses":[{"ip":"127.0.0.1"}],"ports":[{"port":backend_port}]}]
+            }),
+        );
+        put(
+            "k8s/apiregistration.k8s.io/v1/apiservices/_cluster/v1alpha1.wardle.example.com",
+            json!({
+                "apiVersion":"apiregistration.k8s.io/v1","kind":"APIService",
+                "metadata":{"name":"v1alpha1.wardle.example.com"},
+                "spec":{
+                    "group":"wardle.example.com","version":"v1alpha1","versionPriority":15,
+                    "service":{"namespace":"default","name":"kubernetes","port":443},
+                    "caBundle":ca
+                }
+            }),
+        );
+        put(
+            "k8s/apiregistration.k8s.io/v1/apiservices/_cluster/v1.unavailable.example.com",
+            json!({
+                "apiVersion":"apiregistration.k8s.io/v1","kind":"APIService",
+                "metadata":{"name":"v1.unavailable.example.com"},
+                "spec":{
+                    "group":"unavailable.example.com","version":"v1",
+                    "service":{"namespace":"default","name":"missing","port":443}
+                }
+            }),
+        );
+
+        for version in ["v2", "v2beta1"] {
+            let accept = format!(
+                "application/json;g=apidiscovery.k8s.io;v={version};as=APIGroupDiscoveryList"
+            );
+            let (code, body) =
+                http_req_with_headers(addr, "GET", "/apis", &[("Accept", &accept)], None).await;
+            assert_eq!(code, 200, "{body}");
+            let doc: Value = serde_json::from_str(&body).unwrap();
+            let items = doc["items"].as_array().unwrap();
+            let group = items
+                .iter()
+                .find(|g| g["metadata"]["name"] == "wardle.example.com")
+                .expect("aggregated APIService group must appear in discovery");
+            let v = &group["versions"][0];
+            assert_eq!(v["version"], "v1alpha1");
+            assert_eq!(v["freshness"], "Current");
+            let flunders = &v["resources"][0];
+            assert_eq!(flunders["resource"], "flunders");
+            assert_eq!(flunders["scope"], "Namespaced");
+            assert_eq!(flunders["responseKind"]["kind"], "Flunder");
+            assert_eq!(flunders["verbs"], json!(["get", "list", "create"]));
+            assert_eq!(flunders["subresources"][0]["subresource"], "status");
+            let unavailable = items
+                .iter()
+                .find(|g| g["metadata"]["name"] == "unavailable.example.com")
+                .unwrap();
+            assert_eq!(unavailable["versions"][0]["freshness"], "Stale");
+            assert!(items.iter().any(|g| g["metadata"]["name"] == "apps"));
+        }
+        store
+            .delete(
+                b"k8s/apiregistration.k8s.io/v1/apiservices/_cluster/v1alpha1.wardle.example.com",
+            )
+            .ok();
+        let accept = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList";
+        let (_, body) =
+            http_req_with_headers(addr, "GET", "/apis", &[("Accept", accept)], None).await;
+        assert!(!body.contains("wardle.example.com"));
+
+        let _ = tx.send(());
+        let _ = srv.await;
+        backend_task.abort();
     }
 
     #[tokio::test]
@@ -15609,5 +16854,305 @@ Connection: close
 
         let _ = tx.send(());
         let _ = srv.await;
+    }
+
+    async fn capture_admission_reviews() -> (
+        SocketAddr,
+        Arc<parking_lot::Mutex<Vec<Value>>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    Ok((mut sock, _)) = listener.accept() => {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 8192];
+                        loop {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                                let len = head
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if buf.len() >= pos + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            && let Ok(v) = serde_json::from_slice::<Value>(&buf[pos + 4..])
+                        {
+                            seen_srv.lock().push(v);
+                        }
+                        let body = br#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","response":{"uid":"u","allowed":true}}"#;
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(http.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                }
+            }
+        });
+        (addr, seen, stop_tx)
+    }
+
+    #[tokio::test]
+    async fn admission_webhook_receives_authenticated_caller_and_impersonation_requires_permission()
+    {
+        use tachyk_security::{PolicyRule, Role, RoleBinding};
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let rbac = RbacEngine::with_default_roles();
+        rbac.upsert_role(Role {
+            name: "cm-writer".to_string(),
+            rules: vec![PolicyRule {
+                verbs: vec![Verb::Get, Verb::List, Verb::Put],
+                resource_prefixes: vec![
+                    "configmaps/".to_string(),
+                    "validatingwebhookconfigurations/".to_string(),
+                ],
+                namespaces: vec!["*".to_string()],
+            }],
+        });
+        rbac.bind(RoleBinding {
+            subject: "alice".to_string(),
+            role: "cm-writer".to_string(),
+        });
+        let mut tokens = HashMap::new();
+        tokens.insert("tok-admin".to_string(), "admin".to_string());
+        tokens.insert("tok-alice".to_string(), "alice".to_string());
+        let cfg = HttpShimConfig {
+            auth: Some(HttpAuthConfig {
+                rbac,
+                bearer_tokens: tokens,
+                trust_remote_user: false,
+                oidc: None,
+            }),
+            ..HttpShimConfig::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener_with_config(listener, store, cfg, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (wh_addr, seen, wh_stop) = capture_admission_reviews().await;
+        let wh = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "capture-caller" },
+            "webhooks": [{
+                "name": "capture.example.com",
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "failurePolicy": "Fail",
+                "clientConfig": { "url": format!("http://{wh_addr}/validate") },
+                "rules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["configmaps"]
+                }]
+            }]
+        });
+        let (c, b) = http_req_with_headers(
+            addr,
+            "POST",
+            "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+            &[("Authorization", "Bearer tok-admin")],
+            Some(&wh.to_string()),
+        )
+        .await;
+        assert_eq!(c, 201, "{b}");
+
+        let cm = |name: &str| {
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": name }
+            })
+            .to_string()
+        };
+
+        // Authenticated caller is reported as-is.
+        let (c, b) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[("Authorization", "Bearer tok-alice")],
+            Some(&cm("by-alice")),
+        )
+        .await;
+        assert_eq!(c, 201, "{b}");
+
+        // Impersonation without credentials is rejected.
+        let (c, _) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[("Impersonate-User", "admin")],
+            Some(&cm("anon-impersonation")),
+        )
+        .await;
+        assert_eq!(c, 401);
+
+        // An authenticated caller without impersonate permission is rejected.
+        let (c, _) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[
+                ("Authorization", "Bearer tok-alice"),
+                ("Impersonate-User", "admin"),
+            ],
+            Some(&cm("alice-impersonation")),
+        )
+        .await;
+        assert_eq!(c, 403);
+
+        // An administrator may impersonate; the webhook sees the impersonated identity.
+        let (c, b) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[
+                ("Authorization", "Bearer tok-admin"),
+                ("Impersonate-User", "alice"),
+                ("Impersonate-Uid", "alice-uid"),
+            ],
+            Some(&cm("admin-as-alice")),
+        )
+        .await;
+        assert_eq!(c, 201, "{b}");
+
+        let reviews = seen.lock().clone();
+        let names: Vec<(String, String)> = reviews
+            .iter()
+            .map(|r| {
+                (
+                    r["request"]["name"].as_str().unwrap_or("").to_string(),
+                    r["request"]["userInfo"]["username"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert!(
+            names.contains(&("by-alice".to_string(), "alice".to_string())),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("admin-as-alice".to_string(), "alice".to_string())),
+            "{names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|(n, _)| n == "anon-impersonation" || n == "alice-impersonation"),
+            "{names:?}"
+        );
+        for r in &reviews {
+            let ui = r["request"]["userInfo"].to_string();
+            assert!(!ui.contains("system:admin"), "{ui}");
+            assert!(!ui.contains("system:masters"), "{ui}");
+        }
+        let impersonated = reviews
+            .iter()
+            .find(|r| r["request"]["name"] == "admin-as-alice")
+            .unwrap();
+        assert_eq!(impersonated["request"]["userInfo"]["uid"], "alice-uid");
+
+        let _ = wh_stop.send(());
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn jwt_claims_supply_admission_uid_and_extra() {
+        let claims = json!({
+            "sub": "system:serviceaccount:prod:builder",
+            "jti": "jti-1",
+            "kubernetes.io": {
+                "namespace": "prod",
+                "serviceaccount": { "name": "builder", "uid": "sa-uid-9" },
+                "pod": { "name": "web-0", "uid": "pod-uid-9" },
+                "node": { "name": "node-a", "uid": "node-uid-9" }
+            }
+        });
+        let (uid, extra) = jwt_user_uid_and_extra(&claims);
+        assert_eq!(uid, "sa-uid-9");
+        assert_eq!(
+            extra["authentication.kubernetes.io/pod-name"],
+            vec!["web-0".to_string()]
+        );
+        assert_eq!(
+            extra["authentication.kubernetes.io/pod-uid"],
+            vec!["pod-uid-9".to_string()]
+        );
+        assert_eq!(
+            extra["authentication.kubernetes.io/node-name"],
+            vec!["node-a".to_string()]
+        );
+        assert_eq!(
+            extra["authentication.kubernetes.io/credential-id"],
+            vec!["JTI=jti-1".to_string()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod impersonation_attribute_tests {
+    use super::*;
+
+    #[test]
+    fn impersonated_uid_and_extra_require_separate_permissions() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("impersonate-user", "alice".parse().unwrap());
+        assert_eq!(denied_impersonation_attribute(&headers, |_, _| false), None);
+
+        headers.insert("impersonate-uid", "alice-uid".parse().unwrap());
+        assert_eq!(
+            denied_impersonation_attribute(&headers, |_, _| false).as_deref(),
+            Some("uids")
+        );
+        assert_eq!(
+            denied_impersonation_attribute(&headers, |resource, name| {
+                resource == "uids" && name == "alice-uid"
+            }),
+            None
+        );
+
+        headers.insert("impersonate-extra-team", "builders".parse().unwrap());
+        assert_eq!(
+            denied_impersonation_attribute(&headers, |resource, _| resource == "uids").as_deref(),
+            Some("userextras/team")
+        );
+        assert_eq!(
+            denied_impersonation_attribute(&headers, |resource, name| {
+                (resource == "uids" && name == "alice-uid")
+                    || (resource == "userextras/team" && name == "builders")
+            }),
+            None
+        );
     }
 }

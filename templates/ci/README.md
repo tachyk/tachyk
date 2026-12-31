@@ -17,7 +17,7 @@ issue and pull request templates of this repository.
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `version` | `latest` | Release tag to install, for example `v0.3.0`. |
+| `version` | `latest` | Release tag to install, for example `v0.5.1`. |
 | `k8s-http-addr` | `127.0.0.1:6443` | Listen address of the Kubernetes HTTP shim. |
 | `serve-args` | empty | Extra arguments appended to `tachyk serve`. |
 | `verify-signature` | `true` | Verify the Cosign signature of `SHA256SUMS`. |
@@ -37,6 +37,16 @@ issue and pull request templates of this repository.
 Copy a caller into `.github/workflows/` in your project. Pin `@main` to a
 release tag or commit SHA if you want a fixed version of the reusable
 workflow.
+
+## Platform package GitOps workflows
+
+- `platform-validate.yml`: validates `tachyk-platform.yaml` and fails on manifest drift via `tachyk platform render --check`. Pull request runs use ephemeral GitHub-hosted runners; pushes use the self-hosted runner labels.
+- `platform-upgrade-pr.yml`: runs on a weekly schedule or manual dispatch, upgrades pinned platform package versions via `tachyk platform upgrade`, and opens a pull request when changes exist. The latest catalog version comes from `tachyk platform catalog --latest`.
+- `gitlab/platform-gitlab-ci.yml`: GitLab CI pipeline template for configuration validation, drift detection, and scheduled/manual upgrade previews.
+
+The rendered packages were deployed and upgraded with both Argo CD and Flux on 2026-12-31; see the [live Argo CD and Flux recordings](../../docs/platform-packages.md#live-argo-cd-and-flux-recordings).
+
+These CI templates are part of the Apache-2.0 core. See [Versioned Platform Packages](../../docs/platform-packages.md) and its [Editions](../../docs/platform-packages.md#editions) section for details.
 
 ## Repository templates
 

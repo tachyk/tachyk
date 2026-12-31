@@ -25,7 +25,7 @@
         {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "tachyk";
-            version = "0.3.0"; # tachyk-package-version
+            version = "0.5.1"; # tachyk-package-version
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [

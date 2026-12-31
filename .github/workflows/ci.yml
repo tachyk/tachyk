@@ -3,6 +3,9 @@ name: ci
 on:
   push:
     branches: [main]
+  # Start for every pull request so the required check always reports.
+  # Documentation-only pull requests are handled by the lightweight dco job;
+  # the heavy jobs are then skipped, which GitHub counts as a successful check.
   pull_request:
 
 env:
@@ -11,16 +14,44 @@ env:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    name: check
+    needs: [dco]
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.dco.outputs.docs_only == 'true') }}
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     steps:
+      - name: Harden runner egress (GitHub-hosted PR runners)
+        if: runner.environment == 'github-hosted'
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            static.rust-lang.org:443
+            crates.io:443
+            index.crates.io:443
+            static.crates.io:443
+            release-assets.githubusercontent.com:443
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -52,3 +83,92 @@ jobs:
         run: cargo xtask hygiene
       - name: Documentation drift gate
         run: cargo xtask docs-check
+
+  dco:
+    name: dco
+    outputs:
+      docs_only: ${{ steps.changes.outputs.run_rust == 'false' && 'true' || 'false' }}
+    if: github.event_name == 'pull_request'
+    # pull_request-only job: always run on a disposable per-job Hetzner VM.
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk-ephemeral-light] # zizmor: ignore[self-hosted-runner]
+    steps:
+      - name: Harden runner egress
+        if: runner.environment == 'github-hosted'
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            static.rust-lang.org:443
+            crates.io:443
+            index.crates.io:443
+            static.crates.io:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Detect docs-only PR
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: cargo xtask ci-scope
+
+      - name: Verify DCO sign-offs
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          opts=()
+          if [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
+            opts+=(--allow-dependabot)
+          fi
+          cargo xtask dco --range "$BASE_SHA..$HEAD_SHA" "${opts[@]}"
+
+      - name: Hygiene for documentation-only pull request
+        if: steps.changes.outputs.run_rust == 'false'
+        run: cargo xtask hygiene
+      - name: Documentation drift gate for documentation-only pull request
+        if: steps.changes.outputs.run_rust == 'false'
+        run: cargo xtask docs-check
+
+  cargo-vet:
+    name: cargo-vet
+    needs: [dco]
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.dco.outputs.docs_only == 'true') }}
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral-light"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
+      - name: Install pinned cargo-vet
+        env:
+          VET_URL: "https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-unknown-linux-gnu.tar.xz"
+          VET_SHA256: "b4f365ae6acf5f4600e3d4f39102e1ea01228e8b91690ca928324a0aadc267ae"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vet"
+          curl -fsSL "$VET_URL" -o "$RUNNER_TEMP/vet/cargo-vet.tar.xz"
+          echo "${VET_SHA256}  $RUNNER_TEMP/vet/cargo-vet.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/vet/cargo-vet.tar.xz" -C "$RUNNER_TEMP/vet" --strip-components=1
+          echo "$RUNNER_TEMP/vet" >> "$GITHUB_PATH"
+      - name: Verify dependency audits
+        run: cargo vet --locked

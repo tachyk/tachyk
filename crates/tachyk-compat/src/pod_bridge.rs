@@ -1336,6 +1336,31 @@ fn evaluate_scheduling_for_pod(
                 && node_fits_dynamic(alloc, &remaining, req_cpu, req_mem, &req_ext, &req_ports)
                     .is_ok()
             {
+                // Reprieve victims whose removal is not required. Candidates are
+                // removed lowest priority first, so a lower-priority pod that does
+                // not release the contended resource can be selected before the pod
+                // that does. Put such pods back, highest priority first, whenever
+                // the preemptor still fits without them.
+                let mut reprieve_order: Vec<usize> = (0..victims.len()).collect();
+                reprieve_order.sort_by_key(|&i| std::cmp::Reverse(victims[i].priority));
+                let mut reprieved = vec![false; victims.len()];
+                for i in reprieve_order {
+                    remaining.push(victims[i].clone());
+                    if node_fits_dynamic(alloc, &remaining, req_cpu, req_mem, &req_ext, &req_ports)
+                        .is_ok()
+                    {
+                        reprieved[i] = true;
+                    } else {
+                        remaining.retain(|r| r.store_key != victims[i].store_key);
+                    }
+                }
+                if reprieved.iter().any(|r| *r) {
+                    victims = victims
+                        .into_iter()
+                        .zip(reprieved)
+                        .filter_map(|(v, dropped)| if dropped { None } else { Some(v) })
+                        .collect();
+                }
                 let max_prio = victims.iter().map(|v| v.priority).max().unwrap_or(i64::MIN);
                 let count = victims.len();
                 let replace = match &best {
@@ -2421,7 +2446,12 @@ fn resolve_effective_security_context(pod: &Value, container: &Value) -> Option<
         .and_then(|s| s.get("securityContext"))
         .and_then(Value::as_object);
     let c_sc = container.get("securityContext").and_then(Value::as_object);
-    if pod_sc.is_none() && c_sc.is_none() {
+    let host_users_set = pod
+        .get("spec")
+        .and_then(|spec| spec.get("hostUsers"))
+        .and_then(Value::as_bool)
+        .is_some();
+    if pod_sc.is_none() && c_sc.is_none() && !host_users_set {
         return None;
     }
     let run_as_user = c_sc
@@ -2501,6 +2531,26 @@ fn resolve_effective_security_context(pod: &Value, container: &Value) -> Option<
         if !smap.is_empty() {
             out.insert("sysctls".to_string(), Value::Object(smap));
         }
+    }
+    let seccomp = c_sc
+        .and_then(|sc| sc.get("seccompProfile"))
+        .and_then(|sp| sp.get("type"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            pod_sc
+                .and_then(|sc| sc.get("seccompProfile"))
+                .and_then(|sp| sp.get("type"))
+                .and_then(Value::as_str)
+        });
+    if let Some(profile) = seccomp {
+        out.insert("seccomp_profile".to_string(), json!(profile));
+    }
+    if let Some(host_users) = pod
+        .get("spec")
+        .and_then(|spec| spec.get("hostUsers"))
+        .and_then(Value::as_bool)
+    {
+        out.insert("host_users".to_string(), json!(host_users));
     }
     if out.is_empty() {
         None
@@ -2881,6 +2931,131 @@ fn mark_pod_config_error(
     }
 }
 
+fn container_cgroup_resources_json(container: &Value) -> Option<String> {
+    let res_obj = container.get("resources").and_then(Value::as_object)?;
+    let cpu_req = res_obj
+        .get("requests")
+        .and_then(|r| r.get("cpu"))
+        .and_then(Value::as_str)
+        .and_then(crate::policy_resources::parse_cpu_millicores);
+    let cpu_lim = res_obj
+        .get("limits")
+        .and_then(|r| r.get("cpu"))
+        .and_then(Value::as_str)
+        .and_then(crate::policy_resources::parse_cpu_millicores);
+    let mem_req = res_obj
+        .get("requests")
+        .and_then(|r| r.get("memory"))
+        .and_then(Value::as_str)
+        .and_then(crate::policy_resources::parse_memory_bytes);
+    let mem_lim = res_obj
+        .get("limits")
+        .and_then(|r| r.get("memory"))
+        .and_then(Value::as_str)
+        .and_then(crate::policy_resources::parse_memory_bytes);
+    if cpu_req.is_none() && cpu_lim.is_none() && mem_req.is_none() && mem_lim.is_none() {
+        return None;
+    }
+    serde_json::to_string(&json!({
+        "cpu_request_millis": cpu_req,
+        "cpu_limit_millis": cpu_lim,
+        "memory_request_bytes": mem_req,
+        "memory_limit_bytes": mem_lim,
+    }))
+    .ok()
+}
+
+/// Copies in-place pod resize resource changes onto the already bridged native pod
+/// so the node agent can update running container cgroups.
+fn propagate_resized_container_resources(native: &mut Pod, pod: &Value) -> bool {
+    let Some(containers) = pod
+        .get("spec")
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut desired = BTreeMap::new();
+    for c in containers {
+        let Some(name) = c.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        desired.insert(name.to_string(), container_cgroup_resources_json(c));
+    }
+    let mut changed = false;
+    if let Some(raw) = native
+        .runtime_spec
+        .env
+        .get("TACHYK_CONTAINERS_JSON")
+        .cloned()
+        && let Ok(mut specs) = serde_json::from_str::<Vec<ResolvedContainerSpec>>(&raw)
+    {
+        for spec in &mut specs {
+            let Some(want) = desired.get(&spec.name) else {
+                continue;
+            };
+            let current = spec.env.get("TACHYK_CONTAINER_RESOURCES_JSON").cloned();
+            if current.as_ref() != want.as_ref() {
+                match want {
+                    Some(raw) => {
+                        spec.env
+                            .insert("TACHYK_CONTAINER_RESOURCES_JSON".to_string(), raw.clone());
+                    }
+                    None => {
+                        spec.env.remove("TACHYK_CONTAINER_RESOURCES_JSON");
+                    }
+                }
+                changed = true;
+            }
+        }
+        if changed && let Ok(encoded) = serde_json::to_string(&specs) {
+            native
+                .runtime_spec
+                .env
+                .insert("TACHYK_CONTAINERS_JSON".to_string(), encoded);
+        }
+    }
+    let first_name = native
+        .runtime_spec
+        .env
+        .get("TACHYK_CONTAINER_NAME")
+        .cloned()
+        .or_else(|| {
+            containers
+                .first()
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    if let Some(first_name) = first_name
+        && let Some(want) = desired.get(&first_name)
+    {
+        let current = native
+            .runtime_spec
+            .env
+            .get("TACHYK_CONTAINER_RESOURCES_JSON")
+            .cloned();
+        if current.as_ref() != want.as_ref() {
+            match want {
+                Some(raw) => {
+                    native
+                        .runtime_spec
+                        .env
+                        .insert("TACHYK_CONTAINER_RESOURCES_JSON".to_string(), raw.clone());
+                }
+                None => {
+                    native
+                        .runtime_spec
+                        .env
+                        .remove("TACHYK_CONTAINER_RESOURCES_JSON");
+                }
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn project_k8s_pod_to_native(
     store: &Store,
     token_signer: &TokenSigner,
@@ -2891,13 +3066,15 @@ fn project_k8s_pod_to_native(
     node_name: &str,
 ) {
     let nkey = pod_key(ns, name);
+    let tls_src = ProbeTlsSource::from_pod(store, ns, pod);
     if let Some(existing) = store.get(nkey.as_bytes())
         && let Ok(mut ex_pod) = Pod::decode(&existing.value)
         && ex_pod.node_name.as_deref() == Some(node_name)
         && ex_pod.phase != PodPhase::Pending
     {
         // Pod is already running/scheduled on this node; propagate live secret, configMap,
-        // downwardAPI, and projected volume updates without restarting.
+        // downwardAPI, projected volume, and in-place resource updates without restarting.
+        let mut changed = false;
         if let Ok((mut volumes, _, _)) = resolve_pod_volumes(store, token_signer, ns, name, pod) {
             if let Some(prev_vols) = ex_pod
                 .runtime_spec
@@ -2925,8 +3102,14 @@ fn project_k8s_pod_to_native(
                     .runtime_spec
                     .env
                     .insert("TACHYK_VOLUMES_JSON".to_string(), vol_json);
-                let _ = store.put(nkey.into_bytes(), ex_pod.encode().to_vec());
+                changed = true;
             }
+        }
+        if propagate_resized_container_resources(&mut ex_pod, pod) {
+            changed = true;
+        }
+        if changed {
+            let _ = store.put(nkey.into_bytes(), ex_pod.encode().to_vec());
         }
         return;
     }
@@ -3017,10 +3200,10 @@ fn project_k8s_pod_to_native(
             {
                 c_env.insert("TACHYK_SECURITY_CONTEXT_JSON".to_string(), sc_json);
             }
-            if let Some(probes_json) = serialize_k8s_container_probes(c) {
+            if let Some(probes_json) = serialize_k8s_container_probes(c, Some(&tls_src)) {
                 c_env.insert("TACHYK_PROBES_JSON".to_string(), probes_json);
             }
-            if let Some(lc_json) = serialize_k8s_container_lifecycle(c) {
+            if let Some(lc_json) = serialize_k8s_container_lifecycle(c, Some(&tls_src)) {
                 c_env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
             }
             if c.get("stdin").and_then(Value::as_bool) == Some(true) {
@@ -3161,10 +3344,14 @@ fn project_k8s_pod_to_native(
                 env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
             }
             if let Some(first_k8s_c) = containers.first() {
-                if let Some(probes_json) = serialize_k8s_container_probes(first_k8s_c) {
+                if let Some(probes_json) =
+                    serialize_k8s_container_probes(first_k8s_c, Some(&tls_src))
+                {
                     env.insert("TACHYK_PROBES_JSON".to_string(), probes_json);
                 }
-                if let Some(lc_json) = serialize_k8s_container_lifecycle(first_k8s_c) {
+                if let Some(lc_json) =
+                    serialize_k8s_container_lifecycle(first_k8s_c, Some(&tls_src))
+                {
                     env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
                 }
                 if first_k8s_c.get("stdin").and_then(Value::as_bool) == Some(true) {
@@ -3377,10 +3564,10 @@ fn project_k8s_pod_to_native(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            if let Some(probes_json) = serialize_k8s_container_probes(ic) {
+            if let Some(probes_json) = serialize_k8s_container_probes(ic, Some(&tls_src)) {
                 ic_env.insert("TACHYK_PROBES_JSON".to_string(), probes_json);
             }
-            if let Some(lc_json) = serialize_k8s_container_lifecycle(ic) {
+            if let Some(lc_json) = serialize_k8s_container_lifecycle(ic, Some(&tls_src)) {
                 ic_env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
             }
             let ic_restart_policy = ic
@@ -5248,7 +5435,229 @@ fn resolve_probe_port(container: &Value, raw_port: Option<&Value>) -> u16 {
     80
 }
 
-fn convert_k8s_probe(container: &Value, probe: &Value) -> Option<Value> {
+/// Annotation prefix for opt-in HTTPS probe certificate verification.
+const PROBE_TLS_ANNOTATION_PREFIX: &str = "probes.tachyk.dev/";
+/// Upper bound for a CA bundle referenced by a probe TLS annotation.
+const MAX_PROBE_CA_BUNDLE_BYTES: usize = 1024 * 1024;
+
+/// Pod-level inputs used to resolve per-probe TLS annotations.
+#[derive(Clone, Copy)]
+struct ProbeTlsSource<'a> {
+    store: &'a Store,
+    ns: &'a str,
+    annotations: Option<&'a Map<String, Value>>,
+}
+
+impl<'a> ProbeTlsSource<'a> {
+    fn from_pod(store: &'a Store, ns: &'a str, pod: &'a Value) -> Self {
+        Self {
+            store,
+            ns,
+            annotations: pod
+                .get("metadata")
+                .and_then(|m| m.get("annotations"))
+                .and_then(Value::as_object),
+        }
+    }
+
+    /// Looks up `probes.tachyk.dev/<container>.<probe>-<suffix>` first, then
+    /// `probes.tachyk.dev/<probe>-<suffix>`.
+    fn annotation(&self, container: &str, probe: &str, suffix: &str) -> Option<&'a str> {
+        let annotations = self.annotations?;
+        let specific = format!("{PROBE_TLS_ANNOTATION_PREFIX}{container}.{probe}-{suffix}");
+        let general = format!("{PROBE_TLS_ANNOTATION_PREFIX}{probe}-{suffix}");
+        annotations
+            .get(&specific)
+            .or_else(|| annotations.get(&general))
+            .and_then(Value::as_str)
+    }
+}
+
+fn is_valid_probe_tls_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':' | b'_'))
+}
+
+fn is_valid_k8s_object_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+}
+
+/// Loads a CA bundle referenced as `configmap/<name>[/<key>]` or
+/// `secret/<name>[/<key>]` from the pod's namespace.
+fn load_probe_ca_bundle(src: &ProbeTlsSource<'_>, reference: &str) -> Result<String, String> {
+    let parts: Vec<&str> = reference.trim().split('/').collect();
+    if !(parts.len() == 2 || parts.len() == 3) {
+        return Err(format!(
+            "invalid CA bundle reference '{reference}', expected configmap/<name>[/<key>] or secret/<name>[/<key>]"
+        ));
+    }
+    let kind = parts[0].to_ascii_lowercase();
+    let name = parts[1];
+    let key = parts.get(2).copied();
+    if !is_valid_k8s_object_name(name) {
+        return Err(format!("invalid CA bundle object name in '{reference}'"));
+    }
+    let (store_kind, binary) = match kind.as_str() {
+        "configmap" | "configmaps" => ("configmaps", false),
+        "secret" | "secrets" => ("secrets", true),
+        _ => {
+            return Err(format!(
+                "invalid CA bundle reference '{reference}', expected configmap/<name> or secret/<name>"
+            ));
+        }
+    };
+    let store_key = format!("k8s/v1/{store_kind}/{}/{name}", src.ns);
+    let obj = src
+        .store
+        .get(store_key.as_bytes())
+        .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+        .ok_or_else(|| {
+            format!(
+                "CA bundle {kind} '{name}' not found in namespace '{}' or not readable",
+                src.ns
+            )
+        })?;
+
+    let mut entries: BTreeMap<String, String> = BTreeMap::new();
+    if binary {
+        if let Some(data) = obj.get("data").and_then(Value::as_object) {
+            for (k, v) in data {
+                if let Some(b64) = v.as_str()
+                    && let Ok(bytes) = BASE64_STD.decode(b64)
+                    && let Ok(text) = String::from_utf8(bytes)
+                {
+                    entries.insert(k.clone(), text);
+                }
+            }
+        }
+    } else {
+        if let Some(data) = obj.get("data").and_then(Value::as_object) {
+            for (k, v) in data {
+                if let Some(text) = v.as_str() {
+                    entries.insert(k.clone(), text.to_string());
+                }
+            }
+        }
+        if let Some(data) = obj.get("binaryData").and_then(Value::as_object) {
+            for (k, v) in data {
+                if let Some(b64) = v.as_str()
+                    && let Ok(bytes) = BASE64_STD.decode(b64)
+                    && let Ok(text) = String::from_utf8(bytes)
+                {
+                    entries.entry(k.clone()).or_insert(text);
+                }
+            }
+        }
+    }
+
+    let pem = match key {
+        Some(k) => entries
+            .get(k)
+            .cloned()
+            .ok_or_else(|| format!("CA bundle {kind} '{name}' has no key '{k}'"))?,
+        None => {
+            if let Some(v) = entries.get("ca.crt") {
+                v.clone()
+            } else if entries.len() == 1 {
+                entries.values().next().cloned().unwrap_or_default()
+            } else {
+                return Err(format!(
+                    "CA bundle {kind} '{name}' has no 'ca.crt' key; name the key in the reference"
+                ));
+            }
+        }
+    };
+    if pem.len() > MAX_PROBE_CA_BUNDLE_BYTES {
+        return Err(format!("CA bundle {kind} '{name}' is larger than 1 MiB"));
+    }
+    if !pem.contains("-----BEGIN CERTIFICATE-----") {
+        return Err(format!(
+            "CA bundle {kind} '{name}' does not contain a PEM certificate"
+        ));
+    }
+    Ok(pem)
+}
+
+/// Resolves the TLS policy for one HTTPS probe or lifecycle hook of a container.
+///
+/// Returns `None` when no TLS annotation applies, which keeps the serialized
+/// probe identical to earlier versions and keeps the kubelet-compatible default.
+fn resolve_probe_tls(
+    src: Option<&ProbeTlsSource<'_>>,
+    container: &Value,
+    probe: &Value,
+    probe_name: &str,
+) -> Option<Value> {
+    let src = src?;
+    probe.get("httpGet")?;
+    let container_name = container.get("name").and_then(Value::as_str).unwrap_or("");
+    let verify = src.annotation(container_name, probe_name, "tls-verify");
+    let ca = src.annotation(container_name, probe_name, "tls-ca");
+    let server_name = src.annotation(container_name, probe_name, "tls-server-name");
+    if verify.is_none() && ca.is_none() && server_name.is_none() {
+        return None;
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let verify_enabled = match verify.map(str::trim) {
+        None => {
+            errors.push(format!(
+                "{probe_name}-tls-ca or {probe_name}-tls-server-name is set without {probe_name}-tls-verify: \"true\""
+            ));
+            false
+        }
+        Some(v) if v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v.eq_ignore_ascii_case("false") => false,
+        Some(v) => {
+            errors.push(format!(
+                "{probe_name}-tls-verify must be \"true\" or \"false\", got '{v}'"
+            ));
+            false
+        }
+    };
+
+    let mut tls = Map::new();
+    tls.insert("verify".to_string(), Value::Bool(verify_enabled));
+    if verify_enabled {
+        if let Some(reference) = ca {
+            match load_probe_ca_bundle(src, reference) {
+                Ok(pem) => {
+                    tls.insert("ca_pem".to_string(), Value::String(pem));
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if let Some(name) = server_name {
+            let name = name.trim();
+            if is_valid_probe_tls_server_name(name) {
+                tls.insert("server_name".to_string(), Value::String(name.to_string()));
+            } else {
+                errors.push(format!("invalid {probe_name}-tls-server-name '{name}'"));
+            }
+        }
+    } else if verify.is_some() && (ca.is_some() || server_name.is_some()) {
+        errors.push(format!(
+            "{probe_name}-tls-ca and {probe_name}-tls-server-name require {probe_name}-tls-verify: \"true\""
+        ));
+    }
+    if !errors.is_empty() {
+        // Fail closed: the agent fails this probe instead of connecting
+        // without verification.
+        tls.insert("verify".to_string(), Value::Bool(true));
+        tls.remove("ca_pem");
+        tls.insert("config_error".to_string(), Value::String(errors.join("; ")));
+    }
+    Some(Value::Object(tls))
+}
+
+fn convert_k8s_probe(container: &Value, probe: &Value, tls: Option<Value>) -> Option<Value> {
     let action = if let Some(http) = probe.get("httpGet").and_then(Value::as_object) {
         let host = http
             .get("host")
@@ -5321,6 +5730,14 @@ fn convert_k8s_probe(container: &Value, probe: &Value) -> Option<Value> {
         json!({ "Exec": { "command": cmd, "env": {}, "working_dir": null } })
     };
 
+    let mut action = action;
+    if let (Some(tls), Some(http)) = (
+        tls,
+        action.get_mut("HttpGet").and_then(Value::as_object_mut),
+    ) {
+        http.insert("tls".to_string(), tls);
+    }
+
     Some(json!({
         "action": action,
         "initial_delay_seconds": probe.get("initialDelaySeconds").and_then(Value::as_u64).unwrap_or(0) as u32,
@@ -5331,7 +5748,11 @@ fn convert_k8s_probe(container: &Value, probe: &Value) -> Option<Value> {
     }))
 }
 
-fn convert_k8s_lifecycle_handler(container: &Value, handler: &Value) -> Option<Value> {
+fn convert_k8s_lifecycle_handler(
+    container: &Value,
+    handler: &Value,
+    tls: Option<Value>,
+) -> Option<Value> {
     if let Some(sleep_obj) = handler.get("sleep").and_then(Value::as_object) {
         let secs = sleep_obj
             .get("seconds")
@@ -5339,19 +5760,24 @@ fn convert_k8s_lifecycle_handler(container: &Value, handler: &Value) -> Option<V
             .unwrap_or(0);
         return Some(json!({ "action": null, "sleep_seconds": secs }));
     }
-    let probe = convert_k8s_probe(container, handler)?;
+    let probe = convert_k8s_probe(container, handler, tls)?;
     let action = probe.get("action")?.clone();
     Some(json!({ "action": action, "sleep_seconds": null }))
 }
 
-fn serialize_k8s_container_lifecycle(container: &Value) -> Option<String> {
+fn serialize_k8s_container_lifecycle(
+    container: &Value,
+    src: Option<&ProbeTlsSource<'_>>,
+) -> Option<String> {
     let lc = container.get("lifecycle")?.as_object()?;
-    let post_start = lc
-        .get("postStart")
-        .and_then(|h| convert_k8s_lifecycle_handler(container, h));
-    let pre_stop = lc
-        .get("preStop")
-        .and_then(|h| convert_k8s_lifecycle_handler(container, h));
+    let post_start = lc.get("postStart").and_then(|h| {
+        let tls = resolve_probe_tls(src, container, h, "post-start");
+        convert_k8s_lifecycle_handler(container, h, tls)
+    });
+    let pre_stop = lc.get("preStop").and_then(|h| {
+        let tls = resolve_probe_tls(src, container, h, "pre-stop");
+        convert_k8s_lifecycle_handler(container, h, tls)
+    });
     if post_start.is_none() && pre_stop.is_none() {
         return None;
     }
@@ -5362,16 +5788,22 @@ fn serialize_k8s_container_lifecycle(container: &Value) -> Option<String> {
     .ok()
 }
 
-fn serialize_k8s_container_probes(container: &Value) -> Option<String> {
-    let startup = container
-        .get("startupProbe")
-        .and_then(|p| convert_k8s_probe(container, p));
-    let liveness = container
-        .get("livenessProbe")
-        .and_then(|p| convert_k8s_probe(container, p));
-    let readiness = container
-        .get("readinessProbe")
-        .and_then(|p| convert_k8s_probe(container, p));
+fn serialize_k8s_container_probes(
+    container: &Value,
+    src: Option<&ProbeTlsSource<'_>>,
+) -> Option<String> {
+    let startup = container.get("startupProbe").and_then(|p| {
+        let tls = resolve_probe_tls(src, container, p, "startup");
+        convert_k8s_probe(container, p, tls)
+    });
+    let liveness = container.get("livenessProbe").and_then(|p| {
+        let tls = resolve_probe_tls(src, container, p, "liveness");
+        convert_k8s_probe(container, p, tls)
+    });
+    let readiness = container.get("readinessProbe").and_then(|p| {
+        let tls = resolve_probe_tls(src, container, p, "readiness");
+        convert_k8s_probe(container, p, tls)
+    });
     if startup.is_none() && liveness.is_none() && readiness.is_none() {
         return None;
     }
@@ -5693,6 +6125,12 @@ fn load_pod_certificate_entries(
             "proofOfPossession".to_string(),
             Value::String(BASE64_STD.encode(&kp.proof_of_possession)),
         );
+        if let Ok(csr) = tachyk_security::pod_certificate_stub_pkcs10(&kp.private_key_pem) {
+            spec_obj.insert(
+                "stubPKCS10Request".to_string(),
+                Value::String(BASE64_STD.encode(&csr)),
+            );
+        }
         if !user_ann.is_empty() {
             let mut ann_map = serde_json::Map::new();
             for (k, v) in &user_ann {
@@ -6404,7 +6842,8 @@ mod tests {
             }
         });
         assert_eq!(compute_pod_qos_class(&pod), "Guaranteed");
-        let probes_json = serialize_k8s_container_probes(&pod["spec"]["containers"][0]).unwrap();
+        let probes_json =
+            serialize_k8s_container_probes(&pod["spec"]["containers"][0], None).unwrap();
         let parsed: Value = serde_json::from_str(&probes_json).unwrap();
         assert_eq!(parsed["readiness"]["initial_delay_seconds"], 5);
         assert_eq!(parsed["readiness"]["action"]["HttpGet"]["port"], 8080);
@@ -6507,6 +6946,13 @@ mod tests {
                 .as_str()
                 .unwrap_or("")
                 .is_empty()
+        );
+        assert!(
+            !pcr_obj["spec"]["stubPKCS10Request"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
+            "PodCertificateRequest must include stubPKCS10Request for Kubernetes 1.38 signers"
         );
         let signed_chain =
             "-----BEGIN CERTIFICATE-----\nSIGNED-BY-EXTERNAL-CA\n-----END CERTIFICATE-----\n";
@@ -6617,13 +7063,13 @@ mod tests {
             "terminationMessagePath": "/tmp/term-msg",
             "terminationMessagePolicy": "FallbackToLogsOnError"
         });
-        let probes_raw = serialize_k8s_container_probes(&container).unwrap();
+        let probes_raw = serialize_k8s_container_probes(&container, None).unwrap();
         let probes: Value = serde_json::from_str(&probes_raw).unwrap();
         assert_eq!(probes["liveness"]["action"]["Grpc"]["port"], 50051);
         assert_eq!(probes["liveness"]["action"]["Grpc"]["service"], "liveness");
         assert_eq!(probes["liveness"]["initial_delay_seconds"], 5);
 
-        let lc_raw = serialize_k8s_container_lifecycle(&container).unwrap();
+        let lc_raw = serialize_k8s_container_lifecycle(&container, None).unwrap();
         let lc: Value = serde_json::from_str(&lc_raw).unwrap();
         assert_eq!(lc["post_start"]["action"]["HttpGet"]["path"], "/started");
         assert_eq!(lc["pre_stop"]["action"]["Exec"]["command"][0], "/bin/sh");
@@ -7553,7 +7999,7 @@ mod tests {
             "successThreshold": 0,
             "failureThreshold": 0
         });
-        let converted = convert_k8s_probe(&container, &zero_probe).unwrap();
+        let converted = convert_k8s_probe(&container, &zero_probe, None).unwrap();
         assert_eq!(converted["initial_delay_seconds"], 0);
         assert_eq!(converted["period_seconds"], 10);
         assert_eq!(converted["timeout_seconds"], 1);
@@ -7566,7 +8012,7 @@ mod tests {
             "timeoutSeconds": 5,
             "failureThreshold": 1
         });
-        let converted_grpc = convert_k8s_probe(&container, &grpc_probe).unwrap();
+        let converted_grpc = convert_k8s_probe(&container, &grpc_probe, None).unwrap();
         assert_eq!(converted_grpc["initial_delay_seconds"], 15);
         assert_eq!(converted_grpc["period_seconds"], 10);
         assert_eq!(converted_grpc["timeout_seconds"], 5);
@@ -7766,5 +8212,220 @@ mod tests {
             .expect("bound pod with missing native key should transition to Failed");
         assert_eq!(failed["status"]["phase"], "Failed");
         assert_eq!(failed["status"]["reason"], "NativePodDeleted");
+    }
+    #[test]
+    fn in_place_resize_updates_native_container_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        seed_ready_node(&store, "node-1");
+        let signer = TokenSigner::new_random();
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "resize-live", "namespace": "default", "uid": "resize-live-uid" },
+            "spec": {
+                "nodeName": "node-1",
+                "containers": [
+                    {
+                        "name": "c1",
+                        "image": "busybox",
+                        "resources": { "requests": { "cpu": "20m" } }
+                    },
+                    {
+                        "name": "c2",
+                        "image": "busybox",
+                        "resources": { "requests": { "memory": "10Mi" } }
+                    }
+                ]
+            },
+            "status": { "phase": "Running" }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/resize-live".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        schedule_and_bridge_k8s_pod(&store, &signer, 6443, "default", "resize-live", &pod);
+        let native = Pod::decode(
+            &store
+                .get(pod_key("default", "resize-live").as_bytes())
+                .expect("native pod")
+                .value,
+        )
+        .unwrap();
+        assert_eq!(native.node_name.as_deref(), Some("node-1"));
+
+        let mut resized = pod.clone();
+        resized["spec"]["containers"][0]["resources"] = json!({
+            "requests": { "cpu": "35m" },
+            "limits": { "cpu": "35m", "memory": "50Mi" }
+        });
+        resized["spec"]["containers"][1]["resources"] = json!({
+            "requests": { "memory": "50Mi" },
+            "limits": { "memory": "50Mi" }
+        });
+        schedule_and_bridge_k8s_pod(&store, &signer, 6443, "default", "resize-live", &resized);
+        let native_after = Pod::decode(
+            &store
+                .get(pod_key("default", "resize-live").as_bytes())
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        let specs: Vec<ResolvedContainerSpec> = serde_json::from_str(
+            native_after
+                .runtime_spec
+                .env
+                .get("TACHYK_CONTAINERS_JSON")
+                .expect("containers json"),
+        )
+        .unwrap();
+        let c1 = specs.iter().find(|c| c.name == "c1").unwrap();
+        let c1_res: Value =
+            serde_json::from_str(c1.env.get("TACHYK_CONTAINER_RESOURCES_JSON").unwrap()).unwrap();
+        assert_eq!(c1_res["cpu_limit_millis"], 35, "{c1_res}");
+        assert_eq!(c1_res["memory_limit_bytes"], 50 * 1024 * 1024, "{c1_res}");
+        let c2 = specs.iter().find(|c| c.name == "c2").unwrap();
+        let c2_res: Value =
+            serde_json::from_str(c2.env.get("TACHYK_CONTAINER_RESOURCES_JSON").unwrap()).unwrap();
+        assert_eq!(c2_res["memory_limit_bytes"], 50 * 1024 * 1024, "{c2_res}");
+    }
+
+    fn probe_tls_test_pod(annotations: Value) -> Value {
+        json!({
+            "metadata": { "name": "web", "namespace": "default", "annotations": annotations },
+            "spec": {
+                "containers": [{
+                    "name": "app",
+                    "image": "example",
+                    "livenessProbe": { "httpGet": { "path": "/healthz", "port": 8443, "scheme": "HTTPS" } },
+                    "readinessProbe": { "httpGet": { "path": "/readyz", "port": 8080 } },
+                    "lifecycle": {
+                        "postStart": { "httpGet": { "path": "/started", "port": 8443, "scheme": "HTTPS" } }
+                    }
+                }]
+            }
+        })
+    }
+
+    fn probe_tls_of(store: &Store, pod: &Value, lifecycle: bool) -> Value {
+        let src = ProbeTlsSource::from_pod(store, "default", pod);
+        let c = &pod["spec"]["containers"][0];
+        let raw = if lifecycle {
+            serialize_k8s_container_lifecycle(c, Some(&src)).unwrap()
+        } else {
+            serialize_k8s_container_probes(c, Some(&src)).unwrap()
+        };
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn probe_tls_annotations_default_to_kubelet_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let pod = probe_tls_test_pod(json!({}));
+        let probes = probe_tls_of(&store, &pod, false);
+        assert!(probes["liveness"]["action"]["HttpGet"].get("tls").is_none());
+        let lc = probe_tls_of(&store, &pod, true);
+        assert!(lc["post_start"]["action"]["HttpGet"].get("tls").is_none());
+    }
+
+    #[test]
+    fn probe_tls_annotations_enable_verification_per_probe_with_ca_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let ca = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        store
+            .put(
+                b"k8s/v1/configmaps/default/probe-ca".to_vec(),
+                serde_json::to_vec(&json!({ "data": { "ca.crt": ca } })).unwrap(),
+            )
+            .unwrap();
+        let pod = probe_tls_test_pod(json!({
+            "probes.tachyk.dev/liveness-tls-verify": "true",
+            "probes.tachyk.dev/liveness-tls-ca": "configmap/probe-ca",
+            "probes.tachyk.dev/liveness-tls-server-name": "probe.test"
+        }));
+        let probes = probe_tls_of(&store, &pod, false);
+        let tls = &probes["liveness"]["action"]["HttpGet"]["tls"];
+        assert_eq!(tls["verify"], true, "{tls}");
+        assert_eq!(tls["ca_pem"], ca);
+        assert_eq!(tls["server_name"], "probe.test");
+        assert!(tls.get("config_error").is_none(), "{tls}");
+        // Other probes of the same container keep the default.
+        assert!(
+            probes["readiness"]["action"]["HttpGet"]
+                .get("tls")
+                .is_none()
+        );
+        let lc = probe_tls_of(&store, &pod, true);
+        assert!(lc["post_start"]["action"]["HttpGet"].get("tls").is_none());
+    }
+
+    #[test]
+    fn probe_tls_annotations_support_container_scope_and_secret_bundles() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let ca = "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n";
+        store
+            .put(
+                b"k8s/v1/secrets/default/probe-ca".to_vec(),
+                serde_json::to_vec(&json!({
+                    "data": { "roots.pem": base64::engine::general_purpose::STANDARD.encode(ca) }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let pod = probe_tls_test_pod(json!({
+            "probes.tachyk.dev/app.post-start-tls-verify": "true",
+            "probes.tachyk.dev/app.post-start-tls-ca": "secret/probe-ca/roots.pem",
+            "probes.tachyk.dev/other.liveness-tls-verify": "true"
+        }));
+        let lc = probe_tls_of(&store, &pod, true);
+        let tls = &lc["post_start"]["action"]["HttpGet"]["tls"];
+        assert_eq!(tls["verify"], true, "{tls}");
+        assert_eq!(tls["ca_pem"], ca);
+        // An annotation for another container does not apply to "app".
+        let probes = probe_tls_of(&store, &pod, false);
+        assert!(probes["liveness"]["action"]["HttpGet"].get("tls").is_none());
+    }
+
+    #[test]
+    fn probe_tls_annotation_errors_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        for annotations in [
+            json!({ "probes.tachyk.dev/liveness-tls-verify": "yes" }),
+            json!({
+                "probes.tachyk.dev/liveness-tls-verify": "true",
+                "probes.tachyk.dev/liveness-tls-ca": "configmap/does-not-exist"
+            }),
+            json!({ "probes.tachyk.dev/liveness-tls-ca": "configmap/does-not-exist" }),
+            json!({
+                "probes.tachyk.dev/liveness-tls-verify": "false",
+                "probes.tachyk.dev/liveness-tls-server-name": "probe.test"
+            }),
+            json!({
+                "probes.tachyk.dev/liveness-tls-verify": "true",
+                "probes.tachyk.dev/liveness-tls-server-name": "bad name/../x"
+            }),
+        ] {
+            let pod = probe_tls_test_pod(annotations.clone());
+            let probes = probe_tls_of(&store, &pod, false);
+            let tls = &probes["liveness"]["action"]["HttpGet"]["tls"];
+            assert!(
+                tls["config_error"].as_str().is_some_and(|e| !e.is_empty()),
+                "{annotations}: {tls}"
+            );
+        }
+
+        // Explicit "false" keeps the kubelet-compatible default.
+        let pod = probe_tls_test_pod(json!({ "probes.tachyk.dev/liveness-tls-verify": "false" }));
+        let probes = probe_tls_of(&store, &pod, false);
+        let tls = &probes["liveness"]["action"]["HttpGet"]["tls"];
+        assert_eq!(tls["verify"], false, "{tls}");
+        assert!(tls.get("config_error").is_none(), "{tls}");
     }
 }

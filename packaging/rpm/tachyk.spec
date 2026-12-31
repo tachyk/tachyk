@@ -1,5 +1,5 @@
 Name: tachyk
-Version: 0.3.0
+Version: 0.5.1
 Release: 1
 Summary: RAM-first, Kubernetes-compatible container orchestrator
 License: Apache-2.0

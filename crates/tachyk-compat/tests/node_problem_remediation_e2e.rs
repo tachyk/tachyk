@@ -36,6 +36,7 @@ async fn http_npd_conditions_events_remediation_pipeline_and_prometheus_metrics(
             webhook_url: Some("http://127.0.0.1:1/unused-dry-run".to_string()),
             dry_run: false,
             auto_uncordon_on_recovery: true,
+            ..NodeRemediationConfig::default()
         },
         ..HttpShimConfig::default()
     };

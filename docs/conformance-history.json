@@ -1,0 +1,96 @@
+{
+  "conformanceImage": "registry.k8s.io/conformance:v1.38.0",
+  "runner": "hydrophone",
+  "runs": [
+    {
+      "commit": null,
+      "date": "2026-12-25 23:08 to 2026-12-26 00:30",
+      "failed": 0,
+      "failedTests": [],
+      "infra": "3-node Scaleway `DEV1-L`, Ubuntu 24.04, VXLAN overlay",
+      "passed": 467,
+      "skipped": 0,
+      "skippedTests": [],
+      "total": 467,
+      "version": "v0.4.0"
+    },
+    {
+      "commit": null,
+      "date": "2026-12-28 09:13 to 11:03",
+      "failed": 73,
+      "failedTests": [],
+      "infra": "3-node Hetzner Cloud, Ubuntu 24.04, VXLAN overlay",
+      "passed": 394,
+      "skipped": 0,
+      "skippedTests": [],
+      "total": 467,
+      "version": "development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80)"
+    },
+    {
+      "commit": "79d6b15625d29da7c3ca42aff97b956141b92da4",
+      "date": "2026-12-29 19:59 to 21:39",
+      "failed": 4,
+      "failedTests": [
+        "[It] [sig-apps] Daemon set should rollback without unnecessary restarts [Conformance] [Serial]",
+        "[It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] should allow server and client pods to establish an mTLS connection [MinimumKubeletVersion:1.37] [Conformance]",
+        "[It] [sig-node] ImageVolume should succeed with pod and pull policy of Always [LinuxOnly] [MinimumKubeletVersion:1.35] [Conformance]",
+        "[It] [sig-scheduling] SchedulerPredicates validates that NodeSelector is respected if not matching [Conformance] [Serial]"
+      ],
+      "infra": "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay",
+      "passed": 463,
+      "skipped": 0,
+      "skippedTests": [],
+      "total": 467,
+      "trigger": "manual",
+      "version": "development build (0.5.0)"
+    },
+    {
+      "commit": "96a3d5cf8bef9b2af39ea1bd21bf17250d4db194",
+      "date": "2026-12-29 23:27 to 2026-12-30 01:05",
+      "failed": 2,
+      "failedTests": [
+        "[It] [sig-apps] Deployment deployment should support proportional scaling [Conformance]",
+        "[It] [sig-apps] StatefulSet Basic StatefulSet functionality [StatefulSetBasic] should have a working scale subresource [Conformance]"
+      ],
+      "infra": "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay",
+      "passed": 465,
+      "skipped": 0,
+      "skippedTests": [],
+      "total": 467,
+      "version": "development build (0.5.0)"
+    },
+    {
+      "commit": "22bca72a555e2c839210a12112847148a9f88368",
+      "date": "2026-12-30 02:00 to 03:57",
+      "failed": 6,
+      "failedTests": [
+        "[It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] MaxExpirationSeconds validations should issue certificate with default life time (24h) when MaxExpirationSeconds is not set [MinimumKubeletVersion:1.37] [Conformance]",
+        "[It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] should allow server and client pods to establish an mTLS connection [MinimumKubeletVersion:1.37] [Conformance]",
+        "[It] [sig-node] Container Lifecycle Hook when create a pod with lifecycle hook should execute poststart http hook properly [Conformance] [NodeConformance]",
+        "[It] [sig-node] Container Lifecycle Hook when create a pod with lifecycle hook should execute prestop exec hook properly [Conformance] [NodeConformance]",
+        "[It] [sig-node] Probing container should *not* be restarted with a GRPC liveness probe [Conformance] [NodeConformance]",
+        "[It] [sig-node] Probing container should *not* be restarted with a tcp:8080 liveness probe [Conformance] [NodeConformance]"
+      ],
+      "infra": "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay",
+      "passed": 461,
+      "skipped": 0,
+      "skippedTests": [],
+      "total": 467,
+      "version": "development build (0.5.0)"
+    },
+    {
+      "commit": "53362dccabcddc1924bb444618cac11f98c7077c",
+      "date": "2026-12-30 10:18 to 11:41",
+      "failed": 0,
+      "failedTests": [],
+      "infra": "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay",
+      "passed": 467,
+      "skipped": 0,
+      "skippedTests": [],
+      "total": 467,
+      "version": "development build (0.5.0)"
+    }
+  ],
+  "schemaVersion": 1,
+  "suite": "Kubernetes v1.38.0 [Conformance]"
+}

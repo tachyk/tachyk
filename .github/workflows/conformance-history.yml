@@ -1,0 +1,188 @@
+name: conformance-history
+
+# Runs the full Kubernetes conformance suite on a temporary three-node
+# cluster once a week and on every release tag, records the result in
+# docs/conformance-history.json and docs/conformance.md, and opens a
+# documentation pull request when the result changed.
+# See docs/conformance.md, section "Automated conformance history".
+
+on:
+  schedule:
+    - cron: "17 3 * * 0"
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Use the committed JUnit fixture instead of creating cloud servers"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-history
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  conformance:
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    timeout-minutes: 300
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Resolve the tested commit and version
+        id: meta
+        run: |
+          {
+            echo "STATE_DIR=${RUNNER_TEMP}/conformance-lab-${RUN_KEY}"
+            echo "RESULTS_DIR=${RUNNER_TEMP}/conformance-results-${RUN_KEY}"
+          } >> "$GITHUB_ENV"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            commit="$(git rev-list -n 1 "$GITHUB_SHA")"
+            version="${GITHUB_REF_NAME}"
+            trigger="release"
+          else
+            git fetch --no-tags origin main
+            git checkout --detach origin/main
+            commit="$(git rev-parse HEAD)"
+            version="development build ($(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tachyk-cli") | .version'))"
+            trigger="${GITHUB_EVENT_NAME}"
+          fi
+          {
+            echo "commit=$commit"
+            echo "version=$version"
+            echo "trigger=$trigger"
+          } >> "$GITHUB_OUTPUT"
+          echo "Testing $commit ($version, trigger $trigger)"
+          cp docs/conformance-history.json "$RUNNER_TEMP/conformance-history-before.json"
+
+      - name: Dry run with the JUnit fixture
+        if: env.DRY_RUN == 'true'
+        run: |
+          mkdir -p "$RESULTS_DIR"
+          cargo xtask conformance-report \
+            --junit xtask/fixtures/junit_conformance_fixture.xml \
+            --commit "${{ steps.meta.outputs.commit }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --date "$(date -u '+%Y-%m-%d %H:%M')" \
+            --infra "dry run with xtask/fixtures/junit_conformance_fixture.xml" \
+            --trigger dry-run \
+            --dry-run \
+            --out-dir "$RESULTS_DIR/preview"
+          git diff --exit-code -- docs/conformance-history.json docs/conformance.md
+
+      - name: Check the Hetzner Cloud token
+        if: env.DRY_RUN != 'true'
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+        run: |
+          if [ -z "${HCLOUD_TOKEN}" ]; then
+            echo "The HCLOUD_TOKEN repository secret is not configured." >&2
+            exit 1
+          fi
+
+      - name: Build tachyk
+        if: env.DRY_RUN != 'true'
+        run: cargo build --release --locked --bin tachyk
+
+      - name: Create the temporary three-node cluster
+        if: env.DRY_RUN != 'true'
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+        run: cargo xtask conformance-lab provision --state-dir "$STATE_DIR"
+
+      - name: Run hydrophone conformance
+        if: env.DRY_RUN != 'true'
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+        run: cargo xtask conformance-lab run --state-dir "$STATE_DIR" --binary target/release/tachyk
+
+      - name: Collect results
+        if: env.DRY_RUN != 'true'
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+        run: cargo xtask conformance-lab collect --state-dir "$STATE_DIR" --out-dir "$RESULTS_DIR"
+
+      - name: Record the result
+        id: record
+        if: env.DRY_RUN != 'true'
+        run: |
+          started="$(jq -r '.startedAtUtc // empty' "$RESULTS_DIR/run-metadata.json")"
+          finished="$(jq -r '.finishedAtUtc // empty' "$RESULTS_DIR/run-metadata.json")"
+          if [ -n "$started" ] && [ -n "$finished" ]; then
+            if [ "${started%% *}" = "${finished%% *}" ]; then
+              date_range="$started to ${finished#* }"
+            else
+              date_range="$started to $finished"
+            fi
+          else
+            date_range="$(date -u '+%Y-%m-%d %H:%M')"
+          fi
+          cargo xtask conformance-report \
+            --junit "$RESULTS_DIR/junit_01.xml" \
+            --commit "${{ steps.meta.outputs.commit }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --date "$date_range" \
+            --infra "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay" \
+            --trigger "${{ steps.meta.outputs.trigger }}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          cargo xtask conformance-report --changed-since "$RUNNER_TEMP/conformance-history-before.json"
+
+      - name: Open a documentation pull request when the result changed
+        if: env.DRY_RUN != 'true' && steps.record.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          short="$(echo '${{ steps.meta.outputs.commit }}' | cut -c1-12)"
+          branch="docs/conformance-history-${short}-${GITHUB_RUN_ID}"
+          latest="$(jq -r '.runs[-1] | "\(.passed)/\(.total) passed, \(.failed) failed, \(.skipped) skipped"' docs/conformance-history.json)"
+          git config user.name "tachyk Contributors"
+          git config user.email "maintainers@tachyk.dev"
+          git checkout -b "$branch"
+          git add docs/conformance-history.json docs/conformance.md README.md ROADMAP.md
+          git commit -s -m "docs: record conformance result for ${short}"
+          git push origin "HEAD:refs/heads/$branch"
+          {
+            echo "Records the conformance result for commit ${{ steps.meta.outputs.commit }} (${{ steps.meta.outputs.version }}): ${latest}."
+            echo
+            echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } > "$RUNNER_TEMP/conformance-pr-body.md"
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "docs: record conformance result for ${short}" \
+            --body-file "$RUNNER_TEMP/conformance-pr-body.md"
+
+      - name: Delete the temporary cluster
+        if: always() && env.DRY_RUN != 'true'
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+        run: cargo xtask conformance-lab cleanup --state-dir "$STATE_DIR"
+
+      - name: Upload conformance results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-results-${{ github.run_id }}
+          path: ${{ runner.temp }}/conformance-results-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 90

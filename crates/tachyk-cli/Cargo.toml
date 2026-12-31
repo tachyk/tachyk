@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [features]
 default = []
+# Opt-in build flag enabling --insecure-skip-verify on tachyk upgrade apply (disabled in default release builds).
+insecure-skip-verify = []
 fips = ["tachyk-security/fips", "tachyk-api/fips", "tachyk-store/fips", "tachyk-wal/fips"]
 fips-module = ["fips", "tachyk-security/fips-module", "tachyk-api/fips-module", "tachyk-store/fips-module", "tachyk-wal/fips-module"]
 
@@ -69,5 +71,7 @@ assets = [
 ]
 
 [dev-dependencies]
+aws-lc-rs.workspace = true
+rcgen.workspace = true
 flate2.workspace = true
 tar.workspace = true

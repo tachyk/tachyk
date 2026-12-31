@@ -2,6 +2,10 @@
 
 `tachyk` keeps its official Terraform and OpenTofu modules in [`tachyk/terraform-null-tachyk`](https://github.com/tachyk/terraform-null-tachyk) synchronized with the CLI and runtime features in this repository.
 
+The root module, each provider module, and the cloud-init worker join module provide optional `pod_mtu` and `overlay_mtu` variables, corresponding to `--pod-mtu` and `--overlay-mtu`. Leave both unset to derive the MTU automatically from the uplink. See [Pod and Overlay MTU](networking.md#pod-and-overlay-mtu).
+
+For failure domains, the root and provider modules provide `control_plane_failure_domains` and `worker_failure_domain`, and the cloud-init worker join module provides `failure_domain`. See [Failure Domains and Voter Placement](raft-ha.md#7-failure-domains-and-voter-placement).
+
 ## Pure-Rust Manifest Generator (`cargo xtask terraform-manifest`)
 
 The `xtask` binary extracts all global flags, subcommands, and subcommand flags directly from `crates/tachyk-cli/src/main.rs` into a deterministic JSON manifest at `docs/terraform-feature-manifest.json`:

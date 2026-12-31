@@ -22,6 +22,10 @@ pub struct BackupScheduleConfig {
     pub prefix: String,
     pub interval: Duration,
     pub retention: usize,
+    /// Tiered retention policy. When set, it replaces count-based `retention`.
+    pub retention_policy: Option<super::retention::RetentionPolicy>,
+    /// Object Lock retention applied to each scheduled upload.
+    pub object_lock: Option<(super::s3::ObjectLockMode, u32)>,
     pub encryption_key: Option<BackupEncryptionKey>,
     pub cipher: BackupCipher,
     pub credentials: S3Credentials,
@@ -92,10 +96,24 @@ pub async fn run_scheduled_backup_once(
         bucket: cfg.bucket.clone(),
         key: key_prefix.clone(),
     });
+    let client_for_check = &client;
+    if cfg.object_lock.is_some() {
+        client_for_check
+            .ensure_bucket_object_lock(&cfg.bucket)
+            .await?;
+    }
+    let object_lock = cfg.object_lock.map(|(mode, days)| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        super::s3::ObjectLockRetention::for_days(mode, days, now)
+    });
     let opts = BackupOptions {
         encryption_key: cfg.encryption_key.clone(),
         cipher: cfg.cipher,
         extra_paths: cfg.extra_paths.clone(),
+        object_lock,
     };
 
     match create_backup_with_store(Some(store), data_dir, &target, &opts, Some(&client)).await {
@@ -105,14 +123,36 @@ pub async fn run_scheduled_backup_once(
                 .unwrap_or_default()
                 .as_secs();
             record_backup_run_success(now_unix, summary.archive_size_bytes);
-            if cfg.retention > 0 {
-                let loc = S3Location {
-                    bucket: cfg.bucket.clone(),
-                    key: key_prefix,
+            let loc = S3Location {
+                bucket: cfg.bucket.clone(),
+                key: key_prefix,
+            };
+            if let Some(policy) = cfg.retention_policy {
+                let popts = super::prune::PruneOptions {
+                    policy,
+                    dry_run: false,
                 };
-                if let Err(e) = prune_backups_with_client(&loc, cfg.retention, &client).await {
-                    eprintln!("backup-scheduler: retention prune warning: {e}");
+                match super::prune::prune_backups_with_policy(
+                    &BackupTarget::S3(loc),
+                    &popts,
+                    Some(&client),
+                )
+                .await
+                {
+                    Ok(p) => {
+                        if !p.skipped_locked.is_empty() {
+                            eprintln!(
+                                "backup-scheduler: retention kept {} object(s) protected by object lock",
+                                p.skipped_locked.len()
+                            );
+                        }
+                    }
+                    Err(e) => eprintln!("backup-scheduler: retention prune warning: {e}"),
                 }
+            } else if cfg.retention > 0
+                && let Err(e) = prune_backups_with_client(&loc, cfg.retention, &client).await
+            {
+                eprintln!("backup-scheduler: retention prune warning: {e}");
             }
             Ok(summary)
         }

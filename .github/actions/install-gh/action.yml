@@ -1,0 +1,43 @@
+name: Install GitHub CLI
+description: >-
+  Install a pinned GitHub CLI (gh) release binary after verifying its SHA-256
+  checksum so self-hosted Linux runners do not need gh preinstalled.
+
+inputs:
+  gh-version:
+    description: GitHub CLI version (without leading v).
+    required: false
+    default: 2.108.0
+
+runs:
+  using: composite
+  steps:
+    - name: Download and verify gh
+      shell: bash
+      env:
+        GH_VERSION: ${{ inputs.gh-version }}
+      run: |
+        set -euo pipefail
+        if command -v gh > /dev/null 2>&1; then
+          gh --version
+          exit 0
+        fi
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64)
+            asset="gh_${GH_VERSION}_linux_amd64.tar.gz"
+            sha256="09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e"
+            ;;
+          *)
+            echo "unsupported runner platform: ${RUNNER_OS}-${RUNNER_ARCH}" >&2
+            exit 1
+            ;;
+        esac
+        dir="$RUNNER_TEMP/gh-$GH_VERSION"
+        mkdir -p "$dir"
+        curl -fsSL --retry 5 -o "$dir/$asset" \
+          "https://github.com/cli/cli/releases/download/v${GH_VERSION}/${asset}"
+        echo "$sha256  $dir/$asset" | sha256sum -c -
+        tar -xzf "$dir/$asset" -C "$dir"
+        bin_dir="$dir/gh_${GH_VERSION}_linux_amd64/bin"
+        echo "$bin_dir" >> "$GITHUB_PATH"
+        "$bin_dir/gh" --version

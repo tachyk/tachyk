@@ -196,8 +196,10 @@ async fn wg_mesh_http_registration_discovery_rotation_and_rbac() {
     let peer_a = upd.peers.iter().find(|p| p.node_name == "node-a").unwrap();
     assert_eq!(peer_a.endpoint, "198.51.100.9:51820".parse().unwrap());
 
-    // Prometheus metrics reflect live state.
-    let (st_m, metrics) = send_http(addr, Method::GET, "/metrics", None, None).await;
+    // Prometheus metrics require authentication when API auth is enabled.
+    let (st_m_unauth, _) = send_http(addr, Method::GET, "/metrics", None, None).await;
+    assert_eq!(st_m_unauth, 401);
+    let (st_m, metrics) = send_http(addr, Method::GET, "/metrics", None, Some("admin-tok")).await;
     assert_eq!(st_m, 200);
     assert!(metrics.contains("tachyk_wg_mesh_enabled 1"));
     assert!(metrics.contains("tachyk_wg_mesh_peers 2"));

@@ -4,6 +4,11 @@
 //! - `cargo xtask check`: fmt, clippy, tests, hygiene, and docs-check.
 //! - `cargo xtask hygiene [dir]`: scan for terms that must not ship.
 //! - `cargo xtask docs-check`: documentation drift gate.
+//! - `cargo xtask docs-cli`: regenerate the CLI command reference in `docs/cli.md`.
+//! - `cargo xtask changelog [--check | [--preview] [--release <version>]]`:
+//!   collect changelog.d fragments into CHANGELOG.md.
+//! - `cargo xtask dco --range <base>..<head> [--allow-dependabot]`:
+//!   verify pull request commits carry matching DCO sign-offs.
 //! - `cargo xtask ci-scope`: classify a pull request for the CI fast path.
 //! - `cargo xtask api-auth-check [--base-url <url>] [--token <token>]`:
 //!   verify a live `tachyk serve` rejects unauthenticated Kubernetes API requests.
@@ -15,16 +20,29 @@
 //!   that every referenced `tachyk_*` metric is declared in `crates/`.
 //! - `cargo xtask render-packages --version <v> --checksums <file>`:
 //!   update Homebrew, Nix, Debian, and RPM metadata from `SHA256SUMS`.
+//! - `cargo xtask conformance-report`: record a hydrophone JUnit result in
+//!   `docs/conformance-history.json` and `docs/conformance.md`.
+//! - `cargo xtask conformance-lab`: temporary cloud cluster for scheduled
+//!   conformance runs.
 //! - `cargo xtask packages-check`: validate packaging files and the installer.
 
 mod apiauth;
+mod changelog;
 mod changes;
+mod cli;
+mod conformance;
+mod cve_check;
 mod dashboards;
+mod dco;
+mod dev_metrics;
 mod docs;
+mod drift;
 mod helm_matrix;
 mod hygiene;
 mod packages;
+mod rekor_monitor;
 mod scanreport;
+mod security_tests;
 mod terraform;
 
 use std::env;
@@ -33,7 +51,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check>";
+const USAGE: &str = "usage: cargo xtask <check|dco|hygiene [dir]|docs-check|docs-cli|changelog|ci-scope|api-auth-check|security-tests|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check|rekor-monitor|conformance-report|conformance-lab|upstream-cve-check|k8s-cve-check>";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -59,7 +77,12 @@ fn run_hygiene(dir: &Path) -> bool {
 }
 
 fn run_docs_check(root: &Path) -> bool {
-    let problems = docs::check(root);
+    let mut problems = docs::check(root);
+    problems.extend(drift::check(root));
+    problems.extend(crate::terraform::check(root));
+    if !conformance::run(root, &["--check".to_string()]) {
+        problems.push("docs/conformance.md: generated conformance history is out of date".into());
+    }
     for p in &problems {
         println!("docs-check: {p}");
     }
@@ -77,7 +100,7 @@ fn cargo(root: &Path, args: &[&str]) -> bool {
 }
 
 fn run_check(root: &Path) -> bool {
-    let mut ok = true;
+    let mut ok = changelog::check(root);
     ok &= cargo(root, &["fmt", "--all", "--", "--check"]);
     ok &= cargo(
         root,
@@ -96,6 +119,8 @@ fn run_check(root: &Path) -> bool {
     ok &= run_docs_check(root);
     ok &= dashboards::check(root);
     ok &= packages::check(root);
+    ok &= conformance::run(root, &["--check".to_string()]);
+    ok &= cve_check::run(root, &["--offline".to_string()]);
     println!("check: {}", if ok { "passed" } else { "FAILED" });
     ok
 }
@@ -226,12 +251,26 @@ fn main() -> ExitCode {
             run_hygiene(&dir)
         }
         Some("docs-check") => run_docs_check(&root),
+        Some("docs-cli") => drift::write_cli(&root),
+        Some("changelog") => changelog::run(&root, &args[1..]),
         Some("ci-scope") => run_ci_scope(&root),
+        Some("dco") => dco::run(&root, &args[1..]),
+        Some("dev-metrics") => dev_metrics::run(&root, &args[1..]),
         Some("terraform-manifest") => run_terraform_manifest(&root, &args[1..]),
+        Some("conformance-report") => conformance::run(&root, &args[1..]),
+        Some("conformance-lab") => conformance::run_lab(&root, &args[1..]),
         Some("dashboards-check") => dashboards::check(&root),
         Some("packages-check") => packages::check(&root),
+        Some("rekor-monitor") => rekor_monitor::run(&args[1..]),
         Some("render-packages") => packages::render_packages(&root, &args[1..]),
         Some("api-auth-check") => apiauth::check(&args[1..]),
+        Some("security-tests") => security_tests::run(&root, &args[1..]),
+        Some("upstream-cve-check") => cve_check::run(&root, &args[1..]),
+        Some("k8s-cve-check") => {
+            let mut forwarded = vec!["--upstream".to_string(), "kubernetes".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            cve_check::run(&root, &forwarded)
+        }
         Some("helm-matrix") => helm_matrix::run_matrix(&root, &args[1..]),
         Some("scan-report") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("kubescape"), Some(path)) => scanreport::kubescape(path),

@@ -18,7 +18,8 @@ Every Linux kernel optimization in `tachyk` is probed at runtime (`KernelCapabil
 
 - **Preallocated, pre-zeroed WAL segments:** `try_fallocate_extend` reserves chunks via `fallocate` (default 8 MiB on release Linux builds) and `prezero_extend` keeps segment size fixed so `fdatasync` avoids inode-size metadata flushes. Recovery treats a zero frame header at the logical tail as clean EOF while still catching real torn tails and mid-file CRC32 corruption.
 - **`io_uring` backend (`WalBackendKind`):**
-  - Probes `IoUringSqpoll` (`IORING_SETUP_SQPOLL`), then `IoUring` with `IORING_SETUP_DEFER_TASKRUN` (Linux 6.1+, reduces cross-CPU task work IPIs), and falls back to `PwriteFdatasync`.
+  - Default is `PwriteFdatasync`. `io_uring` is opt-in with `tachyk serve --enable-io-uring` (`TACHYK_ENABLE_IO_URING=true`).
+  - When opted in, probes `IoUringSqpoll` (`IORING_SETUP_SQPOLL`), then `IoUring` with `IORING_SETUP_DEFER_TASKRUN` (Linux 6.1+, reduces cross-CPU task work IPIs), and falls back to `PwriteFdatasync`.
   - Uses pre-registered 1 MiB page-aligned fixed buffers (`AlignedBuffer`, `FIXED_BUF_BYTES = 1 MiB`) with `IORING_OP_WRITE_FIXED` and linked `IORING_OP_FSYNC` (`IORING_FSYNC_DATASYNC`) SQEs in a single `io_uring_enter` syscall.
   - Supports sector-aligned `O_DIRECT` (`DIRECT_IO_ALIGN = 4096`) and `RWF_DSYNC` with automatic buffered fallback when the filesystem rejects direct I/O.
 - **Modern Linux write flags (`WalKernelCaps`):**
@@ -40,8 +41,9 @@ For dedicated bare-metal or VM nodes, `tachyk OS` (`appliance/`) pairs these per
 
 ## 6. CLI Flags & Inspection
 
-- `tachyk serve [--pin-cores] [--mlock] [--landlock] [--seccomp] [--no-dumpable] [--disable-io-uring]`
-- `tachyk agent [--seccomp] [--landlock] [--image-store auto|composefs|overlayfs]`
+- `tachyk serve [--pin-cores] [--mlock] [--landlock] [--seccomp] [--no-dumpable] [--enable-io-uring] [--strict-kernel] [--apply-kernel-sysctls] [--host-firewall]`
+- `tachyk agent [--seccomp] [--landlock] [--image-store auto|composefs|overlayfs] [--strict-kernel] [--apply-kernel-sysctls]`
+- `--disable-io-uring` is still accepted for backwards compatibility; `io_uring` is now off by default. See [Linux Kernel Security Hardening](kernel-security.md) for the security flags and host firewall options.
 - `tachyk status`: displays active `WalBackendKind`, `fallocate` state, `WalKernelCaps`, and `KernelCapabilities`.
 
 ## Phase 2 Kernel Hardening, Netlink, Idmapped Mounts & PSI Scheduling
@@ -73,3 +75,49 @@ For dedicated bare-metal or VM nodes, `tachyk OS` (`appliance/`) pairs these per
 - **CLI Flag & Prometheus Telemetry:** Configured via `--image-store <auto|composefs|overlayfs>` (or `TACHYK_IMAGE_STORE`, default `auto`) on `tachyk agent`, `tachyk join`, and `tachyk image pull`. Exposes `tachyk_kernel_feature_enabled{feature="erofs"|"fsverity"|"composefs"}`, `tachyk_image_store_objects_ingested_total`, `tachyk_image_store_dedup_hits_total`, `tachyk_image_store_dedup_saved_bytes_total`, `tachyk_image_store_fsverity_files_total{result="verified"|"fallback"}`, and `tachyk_image_store_mounts_total{backend="composefs"|"overlayfs",result="mounted"|"fallback"}` on `/metrics`.
 - **Netlink Overlay & `nf_tables` Cutover (`tachyk-net/src/netlink.rs`, `overlay.rs`, `service_proxy.rs`):** `NetlinkExecutor` executes VXLAN (`NETLINK_ROUTE`) and WireGuard (`NETLINK_GENERIC`) device/peer/FDB/ARP/route mutations directly over `AF_NETLINK`, and `ServiceProxyReconciler` commits atomic `nf_tables` DNAT batches over `NETLINK_NETFILTER` before falling back to `ip`/`bridge`/`wg`/`iptables-restore`.
 - **eBPF Service Load Balancing & NetworkPolicy (`tachyk-net/src/ebpf_lb.rs`, `ebpf_policy.rs`):** Pure-Rust `cgroup/connect4`, `cgroup/connect6`, `sockops`, and TCX/TC/`cgroup_skb` eBPF programs loaded via `bpf(2)` (`tachyk net --ebpf-lb --ebpf-policy`) with automatic kernel capability probing, seamless fallback, and Prometheus metrics on `/metrics`.
+
+- **XDP NodePort/ClusterIP fast path (`tachyk net --xdp-nodeport [--xdp-iface <iface>]`):** Pure-Rust `BPF_PROG_TYPE_XDP` ingress DNAT + `BPF_TCX_EGRESS` reverse-NAT (`crates/tachyk-net/src/xdp_nodeport.rs`), probing `XDP_FLAGS_DRV_MODE` (Native) -> `XDP_FLAGS_SKB_MODE` (Generic) -> existing proxy fallback. Requires Linux >= 6.6 with `CAP_BPF` and `CAP_NET_ADMIN`.
+## io_uring network receive with provided buffer rings
+
+Roadmap item 3.3 adds an optional receive path in `crates/tachyk-api/src/io_uring_net.rs`. Accepted TCP connections of the native API server, the Kubernetes HTTP compatibility shim, and incoming Raft peer RPCs can be read by a small set of reactor threads. Each reactor registers one provided buffer ring and keeps one multishot receive request armed per connection, so idle connections do not each hold a dedicated receive buffer. Per-connection queues apply high-water and low-water backpressure, and buffers return to the ring after the reader consumes them.
+
+`tachyk serve --io-uring-net <auto|on|off>` (environment `TACHYK_IO_URING_NET`) selects the path. The default is `off`. `auto` and `on` both probe at startup and fall back to the existing Tokio/epoll reads when the probe fails; `on` differs only in that it is an explicit request. The startup line reports `io_uring_net=active` or `io_uring_net=tokio_epoll`. In [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk), set `io_uring_net` to `auto`, `on`, or `off` (default `off`) in the root module, all 18 provider modules, or the kernel-hardening module.
+
+Requirements and detection:
+
+- Linux 5.19 or later for provided buffer rings, and Linux 6.0 or later for multishot receive. Sources: [io_uring_register_buf_ring(3)](https://man7.org/linux/man-pages/man3/io_uring_register_buf_ring.3.html) and [io_uring_prep_recv_multishot(3)](https://man7.org/linux/man-pages/man3/io_uring_prep_recv_multishot.3.html).
+- `kernel.io_uring_disabled=2` disables io_uring for all tasks, and `kernel.io_uring_disabled=1` disables it for tasks without `CAP_SYS_ADMIN`. The probe reads this sysctl and also performs a real registration, so a seccomp filter that blocks `io_uring_setup` or `io_uring_register` is detected the same way. See the kernel documentation for [io_uring](https://docs.kernel.org/io_uring/io_uring.html).
+- Ubuntu 24.04 kernels `6.8.0-136-generic` and later in that series carried a regression that makes `IORING_REGISTER_PBUF_RING` return `EINVAL` for valid registrations ([Launchpad bug 2162843](https://bugs.launchpad.net/ubuntu/+source/linux/+bug/2162843)). On Hetzner `ccx33` with `6.8.0-163-generic`, `tachyk serve --io-uring-net on` logged `IORING_REGISTER_PBUF_RING failed: Invalid argument (os error 22)` and continued on Tokio/epoll. The same binary enabled the reactor on Linux 6.12 and on Ubuntu 26.04 with `7.0.0-56-generic`.
+- With `kernel.io_uring_disabled=2`, `tachyk serve --io-uring-net auto` logged `io_uring network receive unavailable (disabled by sysctl kernel.io_uring_disabled=2); falling back to tokio/epoll`, and `/metrics` reported `tachyk_io_uring_net_active 0` and `tachyk_io_uring_net_fallbacks_total 1`.
+
+Metrics on the Kubernetes shim `/metrics` endpoint: `tachyk_io_uring_net_active`, `tachyk_io_uring_net_connections_total`, `tachyk_io_uring_net_connections_active`, `tachyk_io_uring_net_fallbacks_total`, `tachyk_io_uring_net_recv_cqes_total`, `tachyk_io_uring_net_recv_bytes_total`, `tachyk_io_uring_net_buf_recycled_total`, `tachyk_io_uring_net_enobufs_total`, `tachyk_io_uring_net_rearms_total`, `tachyk_io_uring_net_backpressure_pauses_total`, `tachyk_io_uring_net_submit_calls_total`.
+
+Measured A/B comparison, Hetzner `ccx33` (AMD EPYC-Milan, 8 dedicated vCPUs), Ubuntu 26.04, kernel `7.0.0-56-generic`, release build, server pinned to CPUs 0-3 and the driver pinned to CPUs 4-7. Workload: 1000 watch clients, 100 updates, 200 concurrent ping clients, three alternating rounds after warmup. The `on` rounds reported `tachyk_io_uring_net_active 1`.
+
+| Mode | Median watch events/s | Median ping/s | Median p50 us | Median p95 us | Median p99 us | Median server CPU ticks | Median RSS KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `off` (Tokio/epoll) | 154,252.4 | 181,344.2 | 2,338 | 4,780 | 5,743 | 259 | 87,032 |
+| `on` (io_uring) | 152,363.3 | 159,408.0 | 2,288 | 3,743 | 4,972 | 252 | 95,904 |
+
+Watch delivery was 1.2% lower and ping throughput was 12.1% lower with io_uring receive. Watch p95 was 21.7% lower and p99 was 13.4% lower. Server CPU ticks were 2.7% lower, and RSS was 8,872 KiB higher. Because receive throughput did not improve, the feature stays opt-in and the default remains the Tokio/epoll path.
+
+## Linux kernel TLS
+
+`tachyk serve --ktls off|auto|on` controls optional Linux kernel TLS for TLS connections. The default is `off`, which uses userspace `rustls`. `auto` uses kernel TLS when the kernel and cipher suite support it and otherwise falls back to userspace `rustls`. `on` requires kernel TLS support at startup. FIPS builds disable kernel TLS. When kernel TLS handles an incoming TLS connection, that connection bypasses `--io-uring-net`.
+
+In the measured loopback benchmark without NIC offload, software kernel TLS reduced userspace CPU usage, but total CPU usage increased and throughput was lower than with userspace `rustls`. See [Linux Kernel TLS (kTLS) Offload](ktls-offload.md) for requirements and measurements.
+
+<a id="10-memfd_secret-key-storage-roadmap-34"></a>
+
+## 10. `memfd_secret` Key Storage (Roadmap 3.4)
+
+Long-lived private key material is kept in hardened memory by `tachyk-wal::secret_memory` and wiped with volatile writes when it is dropped:
+
+- **Keys covered:** WAL and snapshot data encryption keys and local key-encryption keys (`ZeroizingKey`), Secrets encryption-at-rest keys and the KMS v2 data-key cache (`SecretKeyBytes`), backup encryption keys (`BackupEncryptionKey`), the SPIFFE CA private key and JWT-SVID signing key, and the TLS private keys used for serving, client, Raft peer, SPIFFE mTLS, and ACME certificates.
+- **`memfd_secret` backend:** pages created with `memfd_secret(2)` (Linux 5.14 or newer, built with `CONFIG_SECRETMEM=y`) are removed from the kernel direct map, are never swapped, and are left out of hibernation images. Reads of these pages through `/proc/<pid>/mem` fail with `EIO`, and `process_vm_readv(2)` fails with `EFAULT`. Secret pages are charged against `RLIMIT_MEMLOCK`. Keys up to one page share one secret arena with one page per key; larger keys get their own mapping.
+- **Fallback backend:** when `memfd_secret` is unavailable (older kernels returning `ENOSYS`, a seccomp policy returning `EPERM`, `CONFIG_SECRETMEM=n`, `secretmem.enable=0`, non-Linux targets), when creating or mapping the file fails, when the first access faults, or when the locked-memory budget is exhausted, each key is stored in a page-aligned anonymous mapping with `MADV_DONTDUMP` and best-effort `mlock`, the same protection as roadmap item 1.6. A successful `memfd_secret(2)` call and `mmap` do not guarantee that the page is usable: the first access can raise `SIGBUS` or another fatal signal, for example when `RLIMIT_MEMLOCK` is exhausted or the kernel cannot provide a secret page. Every new `memfd_secret` page is therefore first read and written by a short-lived forked probe child, before tachyk stores any key material there. If the probe fails, that page is not handed out and the allocation falls back. The first automatic fallback writes one warning with the reason to standard error per process. `tachyk doctor` reports the result of its own probe as `host.secret_memory`.
+- **Limits of the fallback:** fallback memory is zeroized on drop and, for `mmap`, excluded from core dumps. It is weaker than `memfd_secret`: its pages remain in the kernel direct map and can be read through `/proc/<pid>/mem` by a process with the required access. If `mlock` fails, the pages may also be swapped. On non-Linux targets, or if the anonymous mapping itself fails, keys are kept in zeroized heap memory, which is neither locked nor excluded from core dumps.
+- **Selection:** the global flag `--secret-memory auto|memfd-secret|mmap` or the environment variable `TACHYK_SECRET_MEMORY` (default `auto`). `mmap` keeps the fallback backend even when `memfd_secret` is available. In [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk), set `secret_memory` to `auto` (default), `memfd-secret`, or `mmap` in the root module, any of the 18 provider modules, or the kernel-hardening module.
+- **TLS keys:** rustls normally keeps a parsed provider key for the lifetime of each certificate. tachyk instead keeps only the DER encoding in secret memory and rebuilds the provider key for each handshake signature; the rebuilt key and its temporary DER copy are wiped right after signing.
+- **Metrics:** `/metrics` on `tachyk serve` exports `tachyk_secret_memory_memfd_secret_available`, `tachyk_secret_memory_mode{mode=...}`, `tachyk_secret_memory_keys{backend=...}`, `tachyk_secret_memory_mapped_bytes`, `tachyk_secret_memory_allocations_total{backend=...}`, and `tachyk_secret_memory_fallbacks_total`.
+- **Requirements:** `memfd_secret` needs a Linux kernel 5.14 or newer with `CONFIG_SECRETMEM=y` and works for unprivileged processes. Kernels can disable it at boot with `secretmem.enable=0`; tachyk then uses the fallback automatically. See the Linux kernel documentation for [secret memory](https://docs.kernel.org/mm/secretmem.html) and the [`memfd_secret(2)` manual page](https://man7.org/linux/man-pages/man2/memfd_secret.2.html).

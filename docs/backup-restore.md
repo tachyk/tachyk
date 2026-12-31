@@ -1,5 +1,7 @@
 # Encrypted S3 Backup and Disaster Recovery
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk` provides built-in, zero-dependency, pure-Rust cluster backup and disaster recovery (`tachyk backup` / `tachyk restore`) as well as an automatic scheduled backup controller inside `tachyk serve`.
 
 ## Architecture and Security Model
@@ -42,6 +44,28 @@ S3 credentials are resolved in the following order:
    or INI / `KEY=VALUE` format (`aws_access_key_id`, `aws_secret_access_key`, optional `aws_session_token`).
 2. `TACHYK_S3_ACCESS_KEY_ID` / `TACHYK_S3_SECRET_ACCESS_KEY` (optional `TACHYK_S3_SESSION_TOKEN`).
 3. `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (optional `AWS_SESSION_TOKEN`).
+
+## TLS and Private Certificate Authorities
+
+HTTPS connections to S3 endpoints always verify the server certificate and host name. There is no option to skip verification.
+
+The client trusts three sources of CA certificates:
+
+1. The built-in Mozilla webpki root certificates.
+2. The operating system trust store: `SSL_CERT_FILE` (a PEM bundle) and `SSL_CERT_DIR` when set, otherwise the first existing bundle from `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, or `/etc/ssl/cert.pem`. A private CA installed with the system tools (for example `update-ca-certificates`) is therefore trusted automatically.
+3. An explicit PEM bundle passed with `--s3-ca-file <PEM>` (or `TACHYK_S3_CA_FILE`) on `tachyk backup create`, `tachyk backup list`, `tachyk backup prune`, `tachyk restore`, and the `tachyk dr` commands. Scheduled backups in `tachyk serve` use `--s3-backup-ca-file <PEM>` (or `TACHYK_S3_BACKUP_CA_FILE`).
+
+A missing CA file, or a file without any PEM certificate, is rejected before any request is sent.
+
+```sh
+tachyk backup create s3://tenant-backups/cluster-a/ \
+  --s3-endpoint https://seaweedfs-s3.example.internal \
+  --s3-ca-file /etc/tachyk/s3-private-ca.pem
+
+tachyk restore s3://tenant-backups/cluster-a/backup.tar.gz \
+  --s3-endpoint https://seaweedfs-s3.example.internal \
+  --s3-ca-file /etc/tachyk/s3-private-ca.pem
+```
 
 ## Provider Examples
 
@@ -124,6 +148,44 @@ tachyk backup prune s3://tachyk-dr/prod/ \
 
 Local filesystem backups are also supported by passing a local file or directory path instead of `s3://...`.
 
+### Tiered Retention (Hourly, Daily, Weekly)
+
+Instead of a fixed count, `tachyk backup prune` can apply a tiered retention policy. A backup is kept when at least one rule keeps it:
+
+| Flag | Rule |
+| --- | --- |
+| `--keep-last N` | Always keep the N newest backups (same as `--keep N`). |
+| `--keep-hourly N` | Keep the newest backup in each of the N most recent UTC hours that contain a backup. |
+| `--keep-daily N` | Keep the newest backup in each of the N most recent UTC days that contain a backup. |
+| `--keep-weekly N` | Keep the newest backup in each of the N most recent ISO weeks (Monday 00:00 UTC) that contain a backup. |
+
+Periods without backups are skipped, so a gap in the schedule does not consume retention slots. Buckets are computed in UTC, so daylight-saving changes never split or merge them. `--dry-run` prints which backups would be kept (with the rule that keeps them) and which would be deleted, without deleting anything.
+
+```bash
+tachyk backup prune s3://tachyk-dr/prod/ \
+  --keep-last 3 --keep-hourly 24 --keep-daily 7 --keep-weekly 4 \
+  --dry-run \
+  --s3-endpoint https://fsn1.your-objectstorage.com
+```
+
+When the location is a PITR archive (`manifest.json` next to `snapshots/` and `segments/`), the policy selects snapshots, and every WAL segment that a retained snapshot needs to replay forward is kept, including segments archived after the newest snapshot. Point-in-time restore to any moment at or after the oldest retained snapshot therefore keeps working.
+
+### Immutable Backups with S3 Object Lock
+
+`tachyk backup create --object-lock-days N [--object-lock-mode GOVERNANCE|COMPLIANCE]` uploads the backup with S3 Object Lock retention for N days (default mode `GOVERNANCE`). In `GOVERNANCE` mode, users with special permission can shorten or remove the retention; in `COMPLIANCE` mode nobody can, until it expires. The bucket must have been created with Object Lock enabled; otherwise the upload is refused before anything is written:
+
+```text
+bucket 'tachyk-dr' does not have S3 Object Lock enabled; ...
+```
+
+```bash
+tachyk backup create s3://tachyk-dr/prod/ \
+  --object-lock-days 30 --object-lock-mode COMPLIANCE \
+  --s3-endpoint https://fsn1.your-objectstorage.com
+```
+
+Object Lock uses the standard S3 API and works with any S3-compatible object store that implements it. Pruning never deletes a backup that is still locked (retention not expired or legal hold on): on versioned buckets a plain delete would add a delete marker that hides the backup. Locked backups are skipped and listed as `locked` in the text output and in `skipped_locked` in the JSON output.
+
 ## Scheduled Backups in `tachyk serve`
 
 Configure the built-in background backup controller directly on `tachyk serve`:
@@ -132,7 +194,7 @@ Configure the built-in background backup controller directly on `tachyk serve`:
 tachyk serve \
   --data-dir /var/lib/tachyk \
   --listen 0.0.0.0:7443 \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --s3-backup-endpoint https://fsn1.your-objectstorage.com \
   --s3-backup-bucket tachyk-dr \
   --s3-backup-region fsn1 \
@@ -149,6 +211,8 @@ On every tick, the controller:
 3. Encrypts the archive client-side with `AES-256-GCM`.
 4. Uploads the ciphertext to S3 via SigV4 `PUT`.
 5. Prunes archives exceeding `--s3-backup-retention`.
+
+Scheduled backups accept the same tiered policy through `--s3-backup-keep-last`, `--s3-backup-keep-hourly`, `--s3-backup-keep-daily`, and `--s3-backup-keep-weekly`. When any of these is set, it replaces the count-based `--s3-backup-retention`. `--s3-backup-object-lock-days N` with `--s3-backup-object-lock-mode GOVERNANCE|COMPLIANCE` protects every scheduled upload with Object Lock retention, and the scheduled prune skips locked objects. All of these flags can also be set through the matching `TACHYK_S3_BACKUP_*` environment variables. The root module and all 18 provider modules in [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) expose `s3_backup_keep_last`, `s3_backup_keep_hourly`, `s3_backup_keep_daily`, `s3_backup_keep_weekly`, `s3_backup_object_lock_days`, `s3_backup_object_lock_mode`, and `s3_backup_ca_file`.
 
 ### Prometheus Metrics
 

@@ -8,9 +8,14 @@ mod cell_cli;
 mod dev_cli;
 mod doctor_baseline;
 mod doctor_cli;
+mod doctor_hardening;
+mod doctor_security;
 mod dr_cli;
+mod failure_domain;
+mod maintenance;
 mod migrate_cli;
 mod net_cli;
+mod platform_cli;
 mod playground_cli;
 mod raft_cli;
 mod redact;
@@ -21,6 +26,7 @@ mod support_bundle;
 mod tenant_cli;
 mod upgrade;
 mod upgrade_preflight;
+mod verify_cli;
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -70,6 +76,13 @@ struct Cli {
     /// TLS SNI server name (default: localhost).
     #[arg(long, default_value = "localhost", global = true)]
     tls_server_name: String,
+
+    /// Storage for long-lived key material: auto, memfd-secret, or mmap (default: auto).
+    /// `auto` keeps keys in `memfd_secret(2)` pages removed from the kernel direct map when
+    /// the kernel supports it, and falls back to `mlock`ed anonymous memory excluded from
+    /// core dumps otherwise.
+    #[arg(long, global = true, value_name = "MODE")]
+    secret_memory: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -135,9 +148,53 @@ enum Commands {
         /// Mark the server process non-dumpable (PR_SET_DUMPABLE=0) to block ptrace and core dumps.
         #[arg(long)]
         no_dumpable: bool,
-        /// Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing).
+        /// Refuse to start if required Linux kernel security features (cgroups v2, seccomp, Landlock, openat2, KSPP sysctls) are missing.
+        #[arg(long, env = "TACHYK_STRICT_KERNEL")]
+        strict_kernel: bool,
+        /// Apply KSPP and Kubernetes-compatible kernel hardening sysctls at startup (requires CAP_SYS_ADMIN).
+        #[arg(long, env = "TACHYK_APPLY_KERNEL_SYSCTLS")]
+        apply_kernel_sysctls: bool,
+        /// Install the nftables default-deny inbound host firewall (requires CAP_NET_ADMIN and nft). 6443 stays open; the native API (7443), Raft (7500-7599), and WireGuard (51820/51821) ports accept only cluster peers from Raft membership and the WireGuard mesh registry.
+        #[arg(long, env = "TACHYK_HOST_FIREWALL")]
+        host_firewall: bool,
+        /// Comma-separated SSH TCP ports allowed by --host-firewall, or "off" to block SSH (default 22).
+        #[arg(long, env = "TACHYK_HOST_FIREWALL_SSH_PORTS", default_value = "22")]
+        host_firewall_ssh_ports: String,
+        /// NodePort range allowed by --host-firewall as START-END, or "off" to block NodePorts (default 30000-32767).
+        #[arg(
+            long,
+            env = "TACHYK_HOST_FIREWALL_NODE_PORTS",
+            default_value = "30000-32767"
+        )]
+        host_firewall_node_ports: String,
+        /// Additional cluster peer IP addresses allowed to reach peer-only ports through --host-firewall (comma-separated).
+        #[arg(long, env = "TACHYK_HOST_FIREWALL_PEERS", value_delimiter = ',')]
+        host_firewall_peers: Vec<std::net::IpAddr>,
+        /// Opt in to the Linux io_uring WAL backend (default off for security; pwrite+fdatasync is used by default).
+        #[arg(long, env = "TACHYK_ENABLE_IO_URING")]
+        enable_io_uring: bool,
+        /// Legacy compatibility flag: io_uring WAL backend is now off by default.
         #[arg(long)]
         disable_io_uring: bool,
+        /// Linux kernel TLS (kTLS) offload mode for API, watch fan-out, and Raft mTLS: off | auto | on (always off in FIPS builds).
+        #[arg(long, env = "TACHYK_KTLS", default_value = "off")]
+        ktls: String,
+        /// Require mutual TLS on Raft peer connections (peers present --tls-cert/--tls-key, or --raft-mtls-client-cert/--raft-mtls-client-key, and verify peers against --tls-client-ca). Mutual TLS is also enabled automatically when these TLS options are set. Requires certificates whose SAN covers localhost and that allow both server and client authentication.
+        #[arg(long, env = "TACHYK_RAFT_MTLS")]
+        raft_mtls: bool,
+        /// Client certificate presented on outgoing Raft peer connections when --raft-mtls is set (defaults to --tls-cert).
+        #[arg(long, env = "TACHYK_RAFT_MTLS_CLIENT_CERT")]
+        raft_mtls_client_cert: Option<PathBuf>,
+        /// Private key for --raft-mtls-client-cert (defaults to --tls-key).
+        #[arg(long, env = "TACHYK_RAFT_MTLS_CLIENT_KEY")]
+        raft_mtls_client_key: Option<PathBuf>,
+        /// Allow plaintext (no TLS) Raft peer RPCs on a multi-member cluster. Insecure: peer traffic, including membership changes, is unauthenticated and unencrypted. Single-node servers without peers are unaffected.
+        #[arg(long, env = "TACHYK_INSECURE_RAFT_PLAINTEXT")]
+        insecure_raft_plaintext: bool,
+        /// Linux io_uring network receive with provided buffer rings (auto, on, or off).
+        /// Default off: the dedicated-CPU A/B measurement did not show a receive-throughput gain.
+        #[arg(long, env = "TACHYK_IO_URING_NET", default_value = "off")]
+        io_uring_net: tachyk_api::IoUringNetMode,
         /// Raft node ID (enables multi-node HA Raft mode when set with --raft-addr).
         #[arg(long)]
         node_id: Option<u64>,
@@ -147,6 +204,9 @@ enum Commands {
         /// Comma-separated Raft peers in id=host:port format (e.g. 1=127.0.0.1:7501,2=127.0.0.1:7502,3=127.0.0.1:7503).
         #[arg(long, default_value = "")]
         peers: String,
+        /// Failure domain (zone, site, or rack) of this control-plane server, recorded in the Raft member metadata and as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service.
+        #[arg(long, value_name = "DOMAIN")]
+        failure_domain: Option<String>,
 
         /// Client CA PEM file to verify mTLS client certificates.
         #[arg(long)]
@@ -154,15 +214,57 @@ enum Commands {
         /// Enable built-in in-memory RBAC enforcement (default admin + viewer roles).
         #[arg(long)]
         rbac: bool,
-        /// Path to non-blocking JSONL security audit log.
-        #[arg(long)]
+        /// Path to non-blocking JSONL security audit log (defaults to <data-dir>/audit.jsonl unless --no-audit-log is set).
+        #[arg(long, env = "TACHYK_AUDIT_LOG")]
         audit_log: Option<PathBuf>,
+        /// Disable the default-on JSONL security audit log.
+        #[arg(long, env = "TACHYK_NO_AUDIT_LOG")]
+        no_audit_log: bool,
+        /// Maximum audit log file size in MiB before rotation.
+        #[arg(long, env = "TACHYK_AUDIT_LOG_MAX_SIZE", default_value_t = tachyk_security::DEFAULT_AUDIT_MAX_SIZE_MB)]
+        audit_log_max_size: u64,
+        /// Maximum number of rotated audit log backup files to retain.
+        #[arg(long, env = "TACHYK_AUDIT_LOG_MAX_BACKUPS", default_value_t = tachyk_security::DEFAULT_AUDIT_MAX_BACKUPS)]
+        audit_log_max_backups: usize,
+        /// Maximum age in days for rotated audit log backup files.
+        #[arg(long, env = "TACHYK_AUDIT_LOG_MAX_AGE", default_value_t = tachyk_security::DEFAULT_AUDIT_MAX_AGE_DAYS)]
+        audit_log_max_age: u64,
+        /// Security audit policy level (none, metadata, request, request-response).
+        #[arg(long, env = "TACHYK_AUDIT_POLICY_LEVEL", default_value = "metadata")]
+        audit_policy_level: String,
+        /// Cluster-wide default Pod Security Admission level (restricted, baseline, privileged).
+        #[arg(
+            long,
+            env = "TACHYK_POD_SECURITY_DEFAULT_LEVEL",
+            default_value = "restricted"
+        )]
+        pod_security_default_level: String,
+        /// Comma-separated namespaces exempted from cluster-wide default Pod Security Admission.
+        #[arg(
+            long,
+            env = "TACHYK_POD_SECURITY_EXEMPT_NAMESPACES",
+            value_delimiter = ',',
+            default_value = "kube-system,kube-public,kube-node-lease,tachyk-system"
+        )]
+        pod_security_exempt_namespaces: Vec<String>,
+        /// Automatically apply seccompProfile.type=RuntimeDefault when a pod specifies none.
+        #[arg(long, env = "TACHYK_DEFAULT_SECCOMP_RUNTIME_DEFAULT", default_value_t = true, action = clap::ArgAction::Set)]
+        default_seccomp_runtime_default: bool,
+        /// Automatically set hostUsers=false on non-exempt pods when supported by the kernel (auto, always, never).
+        #[arg(long, env = "TACHYK_DEFAULT_USER_NAMESPACES", default_value = "auto")]
+        default_user_namespaces: String,
         /// Optional HTTP/1.1 + HTTP/2 Kubernetes API compatibility shim listen address (e.g. 127.0.0.1:6443).
         #[arg(long)]
         k8s_http: Option<std::net::SocketAddr>,
         /// Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated).
         #[arg(long = "k8s-token", value_delimiter = ',')]
         k8s_tokens: Vec<String>,
+        /// Trust X-Remote-User and X-Remote-Group headers from an authenticating reverse proxy (requires --tls-cert, --tls-key, and --tls-client-ca).
+        #[arg(long)]
+        k8s_trust_proxy_headers: bool,
+        /// Allow serving --k8s-http over cleartext HTTP or without RBAC/authentication (isolated local development and tests only).
+        #[arg(long)]
+        insecure_cleartext_http: bool,
         /// OpenID Connect / SSO flags, boxed so `serve` stays close in size to the other subcommands.
         #[command(flatten)]
         oidc: Box<OidcServeArgs>,
@@ -214,6 +316,9 @@ enum Commands {
         /// Path to a 256-bit local KEK file for envelope encryption of Kubernetes Secrets at rest.
         #[arg(long, env = "TACHYK_SECRETS_ENCRYPTION_KEY_FILE")]
         secrets_encryption_key_file: Option<PathBuf>,
+        /// Disable default at-rest encryption of Kubernetes Secrets (insecure; emits a warning and fails tachyk doctor).
+        #[arg(long, default_value_t = false)]
+        insecure_plaintext_secrets: bool,
         /// Custom S3-compatible endpoint URL for scheduled cluster backups (AWS S3, R2, Hetzner, Scaleway, MinIO).
         #[arg(long, env = "TACHYK_S3_BACKUP_ENDPOINT")]
         s3_backup_endpoint: Option<String>,
@@ -239,9 +344,35 @@ enum Commands {
         /// Path to a 256-bit encryption key file for client-side AEAD encryption of scheduled S3 backups.
         #[arg(long, env = "TACHYK_S3_BACKUP_ENCRYPTION_KEY_FILE")]
         s3_backup_encryption_key_file: Option<PathBuf>,
+        /// Tiered retention for scheduled S3 backups: always keep the N newest backups (replaces --s3-backup-retention when any tiered flag is set).
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_LAST")]
+        s3_backup_keep_last: Option<usize>,
+        /// Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent UTC hours that have a backup.
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_HOURLY")]
+        s3_backup_keep_hourly: Option<usize>,
+        /// Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent UTC days that have a backup.
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_DAILY")]
+        s3_backup_keep_daily: Option<usize>,
+        /// Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent ISO weeks (Monday 00:00 UTC) that have a backup.
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_WEEKLY")]
+        s3_backup_keep_weekly: Option<usize>,
+        /// Protect each scheduled S3 backup with Object Lock retention for this many days (requires a bucket created with Object Lock enabled).
+        #[arg(long, env = "TACHYK_S3_BACKUP_OBJECT_LOCK_DAYS", value_name = "DAYS")]
+        s3_backup_object_lock_days: Option<u32>,
+        /// Object Lock retention mode for scheduled S3 backups: GOVERNANCE or COMPLIANCE.
+        #[arg(
+            long,
+            env = "TACHYK_S3_BACKUP_OBJECT_LOCK_MODE",
+            default_value = "GOVERNANCE",
+            requires = "s3_backup_object_lock_days"
+        )]
+        s3_backup_object_lock_mode: String,
         /// Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups.
         #[arg(long, env = "TACHYK_S3_CREDENTIALS_FILE")]
         s3_credentials_file: Option<PathBuf>,
+        /// PEM bundle with additional CA certificates trusted for the scheduled S3 backup endpoint over HTTPS (for example a private CA).
+        #[arg(long, env = "TACHYK_S3_BACKUP_CA_FILE", value_name = "PEM")]
+        s3_backup_ca_file: Option<PathBuf>,
         /// Enable cluster-wide strict multi-tenancy namespace isolation (blocks cross-namespace Service/DNS discovery and traffic by default and enforces baseline Pod Security Standards on tenant namespaces).
         #[arg(long, env = "TACHYK_MULTI_TENANCY_ISOLATION")]
         multi_tenancy_isolation: bool,
@@ -320,6 +451,24 @@ enum Commands {
         /// Run automatic node remediation in dry-run mode (plan and audit only, no mutations).
         #[arg(long, env = "TACHYK_REMEDIATION_DRY_RUN")]
         remediation_dry_run: bool,
+        /// Opt-in cloud provider integration (`none` or `openstack`; vendor-neutral default: `none`).
+        #[arg(long, env = "TACHYK_CLOUD_PROVIDER", default_value = "none")]
+        cloud_provider: String,
+        /// Path to OpenStack `clouds.yaml` for Nova/Keystone lifecycle integration.
+        #[arg(long, env = "OS_CLIENT_CONFIG_FILE")]
+        openstack_clouds_file: Option<PathBuf>,
+        /// Cloud profile name inside OpenStack `clouds.yaml`.
+        #[arg(long, env = "OS_CLOUD")]
+        openstack_cloud: Option<String>,
+        /// OpenStack region name override for Keystone service catalog discovery.
+        #[arg(long, env = "OS_REGION_NAME")]
+        openstack_region: Option<String>,
+        /// Safety brake: pause all automatic remediation when this many nodes (count or percentage, e.g. 3 or 30%) are simultaneously NotReady or stale; percentage mode also pauses at 3 or more nodes and never on a single node failure.
+        #[arg(long, env = "TACHYK_REMEDIATION_MAX_UNHEALTHY", default_value = "30%")]
+        remediation_max_unhealthy: String,
+        /// Safety brake: host:port or http(s) URL the control plane must be able to reach before remediating nodes (detects a partitioned control plane).
+        #[arg(long, env = "TACHYK_REMEDIATION_PROBE_TARGET")]
+        remediation_probe_target: Option<String>,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -336,6 +485,27 @@ enum Commands {
         #[command(subcommand)]
         cmd: sec_cli::CertCmd,
     },
+    /// Render or refresh an admin kubeconfig using the active CA trust bundle (old+new during phase 1).
+    Kubeconfig {
+        /// PKI directory containing ca.crt, admin.crt, and admin.key (default: <data-dir>/pki).
+        #[arg(long)]
+        ca_dir: Option<PathBuf>,
+        /// Refresh and print the standalone kubeconfig for a named Cell.
+        #[arg(long)]
+        cell: Option<String>,
+        /// Kubernetes API server URL to embed in the kubeconfig.
+        #[arg(long, default_value = "https://127.0.0.1:6443")]
+        server: String,
+        /// Context and cluster name (default: tachyk).
+        #[arg(long)]
+        context: Option<String>,
+        /// Write the kubeconfig to a file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Merge/update the context in-place inside --out instead of overwriting the whole file.
+        #[arg(long)]
+        merge: bool,
+    },
     /// Inspect SPIFFE workload identities and export the cluster SPIFFE trust bundle.
     Spiffe {
         #[command(subcommand)]
@@ -350,6 +520,11 @@ enum Commands {
     Cell {
         #[command(subcommand)]
         cmd: cell_cli::CellCmd,
+    },
+    /// Generate, validate, diff, and upgrade version-pinned GitOps platform repositories (Argo CD or Flux).
+    Platform {
+        #[command(subcommand)]
+        cmd: platform_cli::PlatformCmd,
     },
     /// Serve the browser-based Kubernetes playground backed by ephemeral per-session Cells.
     Playground {
@@ -487,6 +662,12 @@ enum Commands {
         /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
         #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
         overlay_wg_key_file: Option<PathBuf>,
+        /// Pod interface MTU for pod eth0, veth pairs, and the pod bridge (default: uplink MTU minus the overlay encapsulation overhead).
+        #[arg(long, env = "TACHYK_POD_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        pod_mtu: Option<u16>,
+        /// MTU of the VXLAN or WireGuard overlay device (default: uplink MTU minus the encapsulation overhead).
+        #[arg(long, env = "TACHYK_OVERLAY_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        overlay_mtu: Option<u16>,
         /// Enable optional automatic WireGuard key exchange and peer discovery (off by default).
         #[arg(long, env = "TACHYK_WG_AUTO_MESH")]
         wg_auto_mesh: bool,
@@ -548,6 +729,18 @@ enum Commands {
         /// Number of OOM kills within the sliding window triggering FrequentOOM.
         #[arg(long, env = "TACHYK_NPD_OOM_BURST_THRESHOLD", default_value_t = 3)]
         npd_oom_burst_threshold: u64,
+        /// Opt-in cloud provider metadata discovery (`none` or `openstack`; default: `none`).
+        #[arg(long, env = "TACHYK_CLOUD_PROVIDER", default_value = "none")]
+        cloud_provider: String,
+        /// Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN; never queried from a cloud metadata service.
+        #[arg(long, value_name = "DOMAIN", env = "TACHYK_FAILURE_DOMAIN")]
+        failure_domain: Option<String>,
+        /// Refuse to start if required Linux kernel security features are missing.
+        #[arg(long, env = "TACHYK_STRICT_KERNEL")]
+        strict_kernel: bool,
+        /// Apply KSPP and Kubernetes-compatible kernel hardening sysctls at startup (requires CAP_SYS_ADMIN).
+        #[arg(long, env = "TACHYK_APPLY_KERNEL_SYSCTLS")]
+        apply_kernel_sysctls: bool,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -595,6 +788,12 @@ enum Commands {
         /// Enable eBPF NetworkPolicy enforcement on TCX/TC or cgroup hooks with automatic fallback.
         #[arg(long)]
         ebpf_policy: bool,
+        /// Enable XDP NodePort and ClusterIP ingress fast path on the node uplink interface with automatic native/generic detection and proxy fallback.
+        #[arg(long)]
+        xdp_nodeport: bool,
+        /// Optional uplink network interface name for XDP NodePort attachment (auto-detects default route when omitted).
+        #[arg(long)]
+        xdp_iface: Option<String>,
     },
     /// Benchmark In-Memory DNS QPS, Endpoint Convergence, and L4 Proxy throughput/latency.
     BenchNet {
@@ -662,6 +861,12 @@ enum Commands {
         /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
         #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
         overlay_wg_key_file: Option<PathBuf>,
+        /// Pod interface MTU for pod eth0, veth pairs, and the pod bridge (default: uplink MTU minus the overlay encapsulation overhead).
+        #[arg(long, env = "TACHYK_POD_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        pod_mtu: Option<u16>,
+        /// MTU of the VXLAN or WireGuard overlay device (default: uplink MTU minus the encapsulation overhead).
+        #[arg(long, env = "TACHYK_OVERLAY_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        overlay_mtu: Option<u16>,
         /// Enable optional automatic WireGuard key exchange and peer discovery (off by default).
         #[arg(long, env = "TACHYK_WG_AUTO_MESH")]
         wg_auto_mesh: bool,
@@ -723,6 +928,9 @@ enum Commands {
         /// Number of OOM kills within the sliding window triggering FrequentOOM.
         #[arg(long, env = "TACHYK_NPD_OOM_BURST_THRESHOLD", default_value_t = 3)]
         npd_oom_burst_threshold: u64,
+        /// Opt-in cloud provider metadata discovery (`none` or `openstack`; default: `none`).
+        #[arg(long, env = "TACHYK_CLOUD_PROVIDER", default_value = "none")]
+        cloud_provider: String,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
         peer: Option<std::net::SocketAddr>,
@@ -732,6 +940,15 @@ enum Commands {
         /// Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>).
         #[arg(long)]
         raft_addr: Option<std::net::SocketAddr>,
+        /// Send the Raft join RPC over mutual TLS using --tls-ca, --tls-cert, and --tls-key.
+        #[arg(long, env = "TACHYK_RAFT_MTLS")]
+        raft_mtls: bool,
+        /// Linux kernel TLS mode for the Raft join RPC when --raft-mtls is set: off | auto | on.
+        #[arg(long, env = "TACHYK_KTLS", default_value = "off")]
+        ktls: String,
+        /// Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone and, for Raft voters, in the Raft member metadata. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service.
+        #[arg(long, value_name = "DOMAIN", env = "TACHYK_FAILURE_DOMAIN")]
+        failure_domain: Option<String>,
     },
     /// Dynamically remove a voting node from a Raft cluster.
     Leave {
@@ -741,6 +958,12 @@ enum Commands {
         /// Existing Raft cluster peer address (host:port) to send the leave RPC to.
         #[arg(long, default_value = "127.0.0.1:7501")]
         peer: std::net::SocketAddr,
+        /// Send the Raft leave RPC over mutual TLS using --tls-ca, --tls-cert, and --tls-key.
+        #[arg(long, env = "TACHYK_RAFT_MTLS")]
+        raft_mtls: bool,
+        /// Linux kernel TLS mode for the Raft leave RPC when --raft-mtls is set: off | auto | on.
+        #[arg(long, env = "TACHYK_KTLS", default_value = "off")]
+        ktls: String,
     },
     /// Automatic cloud worker node provisioning and scale-down (Node Autoscaler).
     Autoscaler {
@@ -751,11 +974,18 @@ enum Commands {
         #[command(subcommand)]
         cmd: raft_cli::ClusterCmd,
     },
+    /// Maintenance windows and opt-in automatic upgrades (set, status, run-now, controller).
+    Maintenance {
+        #[command(subcommand)]
+        cmd: maintenance::MaintenanceCmd,
+    },
     /// Zero-downtime rolling control-plane and worker upgrades (preflight, plan, apply, status, rollback).
     Upgrade {
         #[command(subcommand)]
         cmd: upgrade::UpgradeCmd,
     },
+    /// Verify release artifacts (SHA-256 checksums, Sigstore/Cosign bundles, and SLSA provenance).
+    Verify(verify_cli::VerifyArgs),
     /// Benchmark 3-node Raft HA quorum writes and reads.
     BenchRaft {
         /// Comma-separated API endpoints of the Raft cluster nodes.
@@ -775,7 +1005,11 @@ enum Commands {
         value_size: usize,
     },
     /// Show store, WAL, snapshot, and recovery status.
-    Status,
+    Status {
+        /// Output format: text | json. JSON adds named conditions (RaftQuorum, VotersSpreadAcrossFailureDomains, NodesReady, CertificatesValid).
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
     /// Persist an atomic snapshot and compact the WAL.
     Snapshot,
     /// Create, list, prune, and manage encrypted local or S3-compatible cluster backups (or PITR archive via --dest).
@@ -817,6 +1051,9 @@ enum Commands {
         /// Force S3 path-style addressing.
         #[arg(long)]
         s3_path_style: bool,
+        /// PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA).
+        #[arg(long, env = "TACHYK_S3_CA_FILE", value_name = "PEM")]
+        s3_ca_file: Option<PathBuf>,
         /// Output machine-readable JSON summary.
         #[arg(long)]
         json: bool,
@@ -895,7 +1132,7 @@ enum Commands {
     },
     /// Run host and cluster preflight and health diagnostics with remediation hints.
     Doctor {
-        /// Output format: text | json.
+        /// Output format: text | json (profiles also accept sarif).
         #[arg(long, default_value = "text")]
         format: String,
         /// Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443).
@@ -904,6 +1141,15 @@ enum Commands {
         /// Exit non-zero on warnings as well as failures.
         #[arg(long)]
         strict: bool,
+        /// Check the running cluster against tachyk secure-default rules with severity ratings.
+        #[arg(long)]
+        security: bool,
+        /// Run a named diagnostic profile instead of the default checks (available: hardening).
+        #[arg(long, value_name = "PROFILE")]
+        profile: Option<String>,
+        /// With --profile: when to exit non-zero: fail (default), warn, or none.
+        #[arg(long, value_name = "LEVEL", requires = "profile")]
+        fail_on: Option<String>,
         /// Capture a JSON cluster health baseline snapshot and write it atomically to this path.
         #[arg(long, value_name = "PATH", conflicts_with = "compare")]
         baseline: Option<PathBuf>,
@@ -965,6 +1211,8 @@ fn overlay_settings_from_cli(
     interface: Option<String>,
     port: Option<u16>,
     wg_key_file: Option<PathBuf>,
+    pod_mtu: Option<u16>,
+    overlay_mtu: Option<u16>,
     node_ip: Option<&str>,
     wg_auto_mesh: bool,
     wg_relay: bool,
@@ -982,6 +1230,12 @@ fn overlay_settings_from_cli(
     }
     if wg_key_file.is_some() {
         settings.wg_private_key_file = wg_key_file;
+    }
+    if pod_mtu.is_some() {
+        settings.pod_mtu = pod_mtu;
+    }
+    if overlay_mtu.is_some() {
+        settings.overlay_mtu = overlay_mtu;
     }
     if wg_auto_mesh {
         settings.wg_auto_mesh = true;
@@ -1012,6 +1266,12 @@ fn cni_settings_from_cli(
 fn main() {
     tachyk_security::install_default_crypto_provider();
     let cli = Cli::parse();
+    if let Some(mode) = cli.secret_memory.as_deref()
+        && let Err(err) = tachyk_wal::secret_memory::configure_secret_memory(mode)
+    {
+        eprintln!("error: {err}");
+        std::process::exit(2);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1019,6 +1279,50 @@ fn main() {
     if let Err(err) = rt.block_on(run(cli)) {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+struct MembershipTls<'a> {
+    tls_ca: Option<&'a std::path::Path>,
+    tls_cert: Option<&'a std::path::Path>,
+    tls_key: Option<&'a std::path::Path>,
+    server_name: &'a str,
+}
+
+async fn send_membership_rpc(
+    tls_options: MembershipTls<'_>,
+    require_mtls: bool,
+    ktls: &str,
+    peer: std::net::SocketAddr,
+    req: tachyk_raft::rpc::RaftRpc,
+) -> Result<tachyk_raft::rpc::RaftRpc, Box<dyn std::error::Error>> {
+    let tls_ca = tls_options.tls_ca;
+    let tls_cert = tls_options.tls_cert;
+    let tls_key = tls_options.tls_key;
+    let tls_server_name = tls_options.server_name;
+    let timeout = std::time::Duration::from_secs(5);
+    let requested: tachyk_security::KtlsMode = ktls.parse()?;
+    let ktls_mode = requested.validate_startup(tachyk_security::KtlsCapabilities::probe())?;
+    if require_mtls && (tls_ca.is_none() || tls_cert.is_none() || tls_key.is_none()) {
+        return Err("--raft-mtls requires --tls-ca, --tls-cert, and --tls-key".into());
+    }
+    match (tls_ca, tls_cert, tls_key) {
+        (Some(ca), Some(cert), Some(key)) => {
+            let (client_config, _) =
+                tachyk_security::build_reloadable_client_tls_config(ca, cert, key)?;
+            Ok(tachyk_raft::rpc::send_one_shot_rpc_with_ktls(
+                peer,
+                &req,
+                timeout,
+                Some((client_config, tls_server_name)),
+                ktls_mode,
+            )
+            .await?)
+        }
+        (None, None, None) => Ok(tachyk_raft::rpc::send_one_shot_rpc(peer, &req, timeout).await?),
+        _ => Err(
+            "Raft membership commands with mTLS require --tls-ca, --tls-cert, and --tls-key".into(),
+        ),
     }
 }
 
@@ -1034,15 +1338,40 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             landlock,
             seccomp,
             no_dumpable,
+            strict_kernel,
+            apply_kernel_sysctls,
+            host_firewall,
+            host_firewall_ssh_ports,
+            host_firewall_node_ports,
+            host_firewall_peers,
+            enable_io_uring,
             disable_io_uring,
+            ktls,
+            raft_mtls,
+            raft_mtls_client_cert,
+            raft_mtls_client_key,
+            insecure_raft_plaintext,
+            io_uring_net,
             node_id,
             raft_addr,
             peers,
+            failure_domain,
             tls_client_ca,
             rbac,
             audit_log,
+            no_audit_log,
+            audit_log_max_size,
+            audit_log_max_backups,
+            audit_log_max_age,
+            audit_policy_level,
+            pod_security_default_level,
+            pod_security_exempt_namespaces,
+            default_seccomp_runtime_default,
+            default_user_namespaces,
             k8s_http,
             k8s_tokens,
+            k8s_trust_proxy_headers,
+            insecure_cleartext_http,
             oidc,
             cluster_cidr,
             node_cidr_mask_size,
@@ -1060,6 +1389,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             wg_relay_addr,
             encryption_provider_config,
             secrets_encryption_key_file,
+            insecure_plaintext_secrets,
             s3_backup_endpoint,
             s3_backup_bucket,
             s3_backup_region,
@@ -1067,8 +1397,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             s3_backup_interval,
             s3_backup_retention,
             s3_backup_encryption_key_file,
+            s3_backup_keep_last,
+            s3_backup_keep_hourly,
+            s3_backup_keep_daily,
+            s3_backup_keep_weekly,
+            s3_backup_object_lock_days,
+            s3_backup_object_lock_mode,
             s3_credentials_file,
             multi_tenancy_isolation,
+            s3_backup_ca_file,
             local_storage_path,
             enable_local_csi,
             audit_webhook_url,
@@ -1090,6 +1427,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             remediation_provider,
             remediation_webhook,
             remediation_dry_run,
+            cloud_provider,
+            openstack_clouds_file,
+            openstack_cloud,
+            openstack_region,
+            remediation_max_unhealthy,
+            remediation_probe_target,
         } => {
             let _ = node_problem_detector;
             let node_remediation_cfg = tachyk_compat::node_remediation::NodeRemediationConfig {
@@ -1109,6 +1452,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )?,
                 webhook_url: remediation_webhook.clone(),
                 dry_run: remediation_dry_run,
+                max_unhealthy: tachyk_compat::node_remediation::MaxUnavailable::parse(
+                    &remediation_max_unhealthy,
+                )
+                .map_err(|e| e.replace("max-unavailable", "remediation-max-unhealthy"))?,
+                probe_target: match remediation_probe_target.clone() {
+                    Some(t) if !t.trim().is_empty() => {
+                        tachyk_compat::node_remediation::probe_socket_target(&t)?;
+                        Some(t)
+                    }
+                    _ => None,
+                },
                 ..Default::default()
             };
             let OidcServeArgs {
@@ -1133,6 +1487,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let fips = tachyk_security::validate_fips_startup()?;
+            let ktls_caps = tachyk_security::KtlsCapabilities::probe();
+            let requested_ktls: tachyk_security::KtlsMode = ktls.parse()?;
+            let effective_ktls = requested_ktls.validate_startup(ktls_caps)?;
             let node_cidr_cfg =
                 tachyk_compat::node_cidr::NodeCidrConfig::new(&cluster_cidr, node_cidr_mask_size)?;
             tachyk_compat::node_cidr::configure_node_cidrs(node_cidr_cfg);
@@ -1163,6 +1520,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(p) = &oidc_ca_file {
                     extra_ro.push(p.clone());
                 }
+                if host_firewall {
+                    extra_ro.extend(tachyk_net::host_firewall::host_firewall_landlock_paths());
+                }
                 let mut extra_rw = Vec::new();
                 if let Some(p) = &audit_log
                     && let Some(parent) = p.parent()
@@ -1174,27 +1534,78 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let report = tachyk_api::apply_landlock_sandbox(&policy);
                 tachyk_api::record_landlock_enforced("serve", report.enforced);
             }
-            if no_dumpable {
+            let use_io_uring = enable_io_uring && !disable_io_uring;
+            if apply_kernel_sysctls {
+                let results = tachyk_api::apply_kernel_hardening_sysctls(!use_io_uring);
+                for r in &results {
+                    if !r.applied {
+                        eprintln!("kernel sysctl {}: {}", r.key, r.detail);
+                    }
+                }
+            }
+            if strict_kernel {
+                let eval = tachyk_api::KernelSecurityInventory::probe().evaluate_strict();
+                if !eval.passed {
+                    return Err(format!(
+                        "--strict-kernel refused startup; missing required Linux kernel security features:\n  - {}",
+                        eval.failures.join("\n  - ")
+                    )
+                    .into());
+                }
+            }
+            if no_dumpable || strict_kernel {
                 let _ = tachyk_api::apply_process_non_dumpable();
             }
-            if seccomp {
-                let profile = tachyk_api::SeccompProfile::for_serve();
+            if seccomp || strict_kernel {
+                if let Err(errno) = tachyk_api::apply_mdwe() {
+                    eprintln!(
+                        "PR_SET_MDWE unavailable (errno {errno}); continuing with remaining hardening"
+                    );
+                }
+                let profile = if !use_io_uring {
+                    tachyk_api::SeccompProfile::for_serve_no_io_uring()
+                } else {
+                    tachyk_api::SeccompProfile::for_serve()
+                };
                 let report = tachyk_api::apply_seccomp_profile(&profile);
                 tachyk_api::record_seccomp_enforced("serve", report.enforced);
+                if strict_kernel && !report.enforced {
+                    return Err(format!(
+                        "--strict-kernel requires seccomp enforcement, but installation failed: {:?}",
+                        report.reason
+                    )
+                    .into());
+                }
             }
             let endpoint = Endpoint::parse(&listen)?;
             let kms = tachyk_wal::kms_from_env()?;
             let wal_cfg = tachyk_wal::WalConfig {
                 pin_writer_core: pin_cores,
-                enable_io_uring: !disable_io_uring,
+                enable_io_uring: use_io_uring,
                 kms,
                 ..tachyk_wal::WalConfig::default()
             };
-            let secrets_encryptor = tachyk_security::SecretsEncryptor::from_cli_opts(
-                encryption_provider_config.as_deref(),
-                secrets_encryption_key_file.as_deref(),
-            )?
-            .map(Arc::new);
+            let (secrets_encryptor_opt, auto_secrets_key_path) =
+                tachyk_security::SecretsEncryptor::from_cli_opts_or_default(
+                    encryption_provider_config.as_deref(),
+                    secrets_encryption_key_file.as_deref(),
+                    &cli.data_dir,
+                    insecure_plaintext_secrets,
+                )?;
+            if insecure_plaintext_secrets
+                && encryption_provider_config.is_none()
+                && secrets_encryption_key_file.is_none()
+            {
+                eprintln!(
+                    "WARNING: --insecure-plaintext-secrets is set; Kubernetes Secrets will be stored in plaintext at rest"
+                );
+            } else if let Some(ref kp) = auto_secrets_key_path {
+                eprintln!(
+                    "secrets encryption at rest enabled by default (key file: {})",
+                    kp.display()
+                );
+            }
+            let secrets_encryptor = secrets_encryptor_opt.map(Arc::new);
             let cfg = StoreConfig {
                 wal: wal_cfg,
                 keep_history: !no_history,
@@ -1203,47 +1614,150 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             let store = Arc::new(Store::open(&cli.data_dir, cfg)?);
             let mut raft_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
+            let mut raft_for_brake: Option<Arc<tachyk_raft::RaftNode>> = None;
             let mut raft_handle: Option<tokio::task::JoinHandle<()>> = None;
-            let (tls_cfg, _cert_rotator) = match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
-                (Some(c), Some(k), Some(ca)) => {
-                    let (cfg, resolver) =
-                        tachyk_security::build_reloadable_server_tls_config(c, k, ca)?;
-                    let rotator = tachyk_security::CertRotator::spawn(
-                        resolver,
-                        std::time::Duration::from_secs(30),
-                        None,
-                    );
-                    (Some(cfg), Some(rotator))
-                }
-                (None, None, None) => (None, None),
-                _ => {
-                    return Err(
-                        "mTLS requires all three of --tls-cert, --tls-key, and --tls-client-ca"
-                            .into(),
-                    );
-                }
-            };
+            let mut raft_exit_rx: Option<tokio::sync::oneshot::Receiver<String>> = None;
+            let cert_poll_ms: u64 = std::env::var("TACHYK_CERT_POLL_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(2_000)
+                .max(100);
+            let cert_poll = std::time::Duration::from_millis(cert_poll_ms);
+            let (ca_reload_tx, mut ca_reload_rx) = tokio::sync::watch::channel::<u64>(0);
+            let mut api_cert_resolver: Option<Arc<tachyk_security::ReloadableCertResolver>> = None;
+            let mut raft_cert_resolver: Option<Arc<tachyk_security::ReloadableCertResolver>> = None;
+            let (tls_cfg, _cert_rotator, _raft_cert_rotator, raft_tls_cfg) =
+                match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
+                    (Some(c), Some(k), Some(ca)) => {
+                        let (cfg, resolver) =
+                            tachyk_security::build_reloadable_server_tls_config(c, k, ca)?;
+                        api_cert_resolver = Some(Arc::clone(&resolver));
+                        let tx_cb = ca_reload_tx.clone();
+                        let ca_dirs = [
+                            cli.data_dir.join("pki"),
+                            c.parent().unwrap_or(cli.data_dir.as_path()).to_path_buf(),
+                            cli.data_dir.clone(),
+                        ];
+                        let serving_renew =
+                            tachyk_security::serving_auto_renew_if_ca_available(c, &ca_dirs);
+                        let rotator = tachyk_security::CertRotator::spawn_with_callback(
+                            resolver,
+                            cert_poll,
+                            serving_renew,
+                            Some(Arc::new(move |_| {
+                                tx_cb.send_modify(|n| *n = n.wrapping_add(1));
+                            })),
+                        );
+                        let (raft_tls, raft_rotator) = if node_id.is_some() && raft_addr.is_some() {
+                            let raft_cert = if raft_mtls {
+                                raft_mtls_client_cert.as_ref().unwrap_or(c)
+                            } else {
+                                c
+                            };
+                            let raft_key = if raft_mtls {
+                                raft_mtls_client_key.as_ref().unwrap_or(k)
+                            } else {
+                                k
+                            };
+                            let (rcfg_client, r_resolver) =
+                                tachyk_security::build_reloadable_client_tls_config(
+                                    ca, raft_cert, raft_key,
+                                )?;
+                            raft_cert_resolver = Some(Arc::clone(&r_resolver));
+                            // The API rotator is the only writer of the serving certificate.
+                            // This watcher reloads that certificate from disk.
+                            let r_rot =
+                                tachyk_security::CertRotator::spawn(r_resolver, cert_poll, None);
+                            (
+                                Some(tachyk_raft::RaftTlsConfig {
+                                    server_config: Arc::clone(&cfg),
+                                    client_config: rcfg_client,
+                                    server_name: "localhost".to_string(),
+                                }),
+                                Some(r_rot),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        (Some(cfg), Some(rotator), raft_rotator, raft_tls)
+                    }
+                    (None, None, None) => (None, None, None, None),
+                    _ => {
+                        return Err(
+                            "mTLS requires all three of --tls-cert, --tls-key, and --tls-client-ca"
+                                .into(),
+                        );
+                    }
+                };
+            if raft_mtls
+                && (cli.tls_cert.is_none() || cli.tls_key.is_none() || tls_client_ca.is_none())
+            {
+                return Err(
+                    "--raft-mtls requires --tls-client-ca, --tls-cert, and --tls-key".into(),
+                );
+            }
             let rbac_eng = if rbac {
                 Some(tachyk_security::RbacEngine::with_default_roles())
             } else {
                 None
             };
-            let audit = match audit_log {
-                Some(p) => Some(tachyk_security::AuditLogger::open(&p)?),
-                None => None,
+            let audit = if no_audit_log {
+                None
+            } else {
+                let audit_path = audit_log.unwrap_or_else(|| cli.data_dir.join("audit.jsonl"));
+                let policy_level: tachyk_security::AuditPolicyLevel =
+                    audit_policy_level.parse().map_err(|e: String| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                    })?;
+                let audit_cfg = tachyk_security::AuditLogConfig::new(audit_path)
+                    .with_max_size_mb(audit_log_max_size)
+                    .with_max_backups(audit_log_max_backups)
+                    .with_max_age_days(audit_log_max_age)
+                    .with_policy_level(policy_level);
+                Some(tachyk_security::AuditLogger::open_with_config(audit_cfg)?)
             };
             let k8s_rbac = rbac_eng.clone();
+            let k8s_tls_cfg = tls_cfg.clone();
             let security = if tls_cfg.is_some() || rbac_eng.is_some() || audit.is_some() {
                 Some(ServerSecurity {
                     tls_config: tls_cfg,
                     rbac: rbac_eng,
                     audit,
+                    ktls_mode: effective_ktls,
                 })
             } else {
                 None
             };
+            let (io_uring_net_reactor, io_uring_net_probe) = tachyk_api::IoUringNetReactor::start(
+                io_uring_net,
+                tachyk_api::IoUringNetConfig::default(),
+            );
+            if io_uring_net != tachyk_api::IoUringNetMode::Off && io_uring_net_reactor.is_none() {
+                eprintln!(
+                    "tachyk: io_uring network receive unavailable ({}); falling back to tokio/epoll",
+                    io_uring_net_probe.reason
+                );
+            }
+            let mut active_raft: Option<Arc<tachyk_raft::RaftNode>> = None;
             let server = if let (Some(nid), Some(raddr)) = (node_id, raft_addr) {
                 let peer_list = raft_cli::parse_peers(&peers, nid)?;
+                let persisted_remote_peers =
+                    tachyk_raft::storage::RaftStorage::open(&cli.data_dir)?
+                        .persisted_peers
+                        .is_some_and(|ps| ps.iter().any(|p| p.id != nid));
+                let has_remote_peers =
+                    peer_list.iter().any(|p| p.id != nid) || persisted_remote_peers;
+                if has_remote_peers && raft_tls_cfg.is_none() {
+                    if insecure_raft_plaintext {
+                        eprintln!(
+                            "tachyk: WARNING: --insecure-raft-plaintext is set; Raft peer RPCs are plaintext and unauthenticated. Configure --tls-cert, --tls-key, and --tls-client-ca so peers use mutual TLS."
+                        );
+                    } else {
+                        return Err(
+                            "Raft peer RPCs require mutual TLS: configure --tls-cert, --tls-key, and --tls-client-ca (or pass --insecure-raft-plaintext only on an isolated network)".into(),
+                        );
+                    }
+                }
                 let rcfg = tachyk_raft::RaftConfig {
                     node_id: nid,
                     data_dir: cli.data_dir.clone(),
@@ -1255,32 +1769,74 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     max_batch_size: 256,
                     lease_duration_ms: 75,
                     max_in_flight_appends: 4,
+                    ktls_mode: effective_ktls,
                 };
-                let raft = tachyk_raft::RaftNode::open(rcfg, Arc::clone(&store))?;
+                let raft =
+                    tachyk_raft::RaftNode::open_with_tls(rcfg, Arc::clone(&store), raft_tls_cfg)?;
+                if !insecure_raft_plaintext {
+                    raft.require_peer_tls();
+                }
+                raft.set_io_uring_net(io_uring_net_reactor.clone());
                 raft.attach_store_replicator(false);
+                active_raft = Some(Arc::clone(&raft));
+                let raft_listener = raft.bind_listener().map_err(|e| {
+                    let kind = match &e {
+                        tachyk_raft::RaftError::Io(io) => io.kind(),
+                        _ => std::io::ErrorKind::Other,
+                    };
+                    std::io::Error::new(kind, format!("cannot bind Raft listener on {raddr}: {e}"))
+                })?;
                 let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
+                let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<String>();
+                raft_exit_rx = Some(exit_rx);
                 let raft_bg = Arc::clone(&raft);
                 let rh = tokio::spawn(async move {
-                    let _ = raft_bg
-                        .run(async {
+                    // Report every exit, including panics and cancellation.
+                    struct ReportExit(Option<tokio::sync::oneshot::Sender<String>>);
+                    impl Drop for ReportExit {
+                        fn drop(&mut self) {
+                            if let Some(tx) = self.0.take() {
+                                let _ = tx.send("Raft task terminated unexpectedly".to_string());
+                            }
+                        }
+                    }
+                    let mut report = ReportExit(Some(exit_tx));
+                    let result = raft_bg
+                        .run_with_listener(raft_listener, async {
                             let _ = rrx.await;
                         })
                         .await;
+                    let message = match result {
+                        Ok(()) => "Raft task stopped unexpectedly".to_string(),
+                        Err(e) => format!("Raft task failed: {e}"),
+                    };
+                    if let Some(tx) = report.0.take() {
+                        let _ = tx.send(message);
+                    }
                 });
                 raft_shutdown_tx = Some(rtx);
                 raft_handle = Some(rh);
+                raft_for_brake = Some(Arc::clone(&raft));
                 Server::bind_with_options(&endpoint, Arc::clone(&store), Some(raft), security)
                     .await?
+                    .with_io_uring_net(io_uring_net_reactor.clone())
             } else {
-                Server::bind_with_options(&endpoint, Arc::clone(&store), None, security).await?
+                Server::bind_with_options(&endpoint, Arc::clone(&store), None, security)
+                    .await?
+                    .with_io_uring_net(io_uring_net_reactor.clone())
             };
             let bound = server.local_endpoint()?;
             let wr = store.wal_runtime();
             println!(
-                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={})",
+                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, io_uring_net={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={}, ktls={effective_ktls})",
                 cli.data_dir.display(),
                 node_id,
                 wr.backend,
+                if io_uring_net_reactor.is_some() {
+                    "active"
+                } else {
+                    "tokio_epoll"
+                },
                 wr.fallocate_prealloc,
                 caps.reuseport,
                 caps.quickack,
@@ -1290,8 +1846,262 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             let _ = std::io::stdout().flush();
 
+            {
+                let domain = failure_domain::resolve_failure_domain(
+                    failure_domain.as_deref(),
+                    Some(&cli.data_dir),
+                )?;
+                if let Some(domain) = domain {
+                    failure_domain::persist_failure_domain(&cli.data_dir, &domain)?;
+                    // The node agent registers the control-plane node as `hostname -f`;
+                    // fall back to the kernel hostname when that lookup fails.
+                    let node_name = std::process::Command::new("hostname")
+                        .arg("-f")
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|h| !h.is_empty())
+                        .or_else(|| {
+                            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                                .ok()
+                                .map(|h| h.trim().to_string())
+                                .filter(|h| !h.is_empty())
+                        });
+                    if let Some(nid) = node_id {
+                        failure_domain::spawn_member_metadata_publisher(
+                            Arc::clone(&store),
+                            failure_domain::MemberMetadata {
+                                node_id: nid,
+                                failure_domain: Some(domain.clone()),
+                                node_name: node_name.clone(),
+                            },
+                        );
+                    }
+                    if let Some(name) = node_name {
+                        failure_domain::spawn_node_zone_labeler(Arc::clone(&store), name, domain);
+                    }
+                }
+            }
             let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+            if host_firewall {
+                let ssh_ports = parse_host_firewall_ports(&host_firewall_ssh_ports)?;
+                let node_port_range = parse_host_firewall_range(&host_firewall_node_ports)?;
+                let mut peer_tcp_ports = vec![7443];
+                if let Ok(addr) = listen.parse::<std::net::SocketAddr>()
+                    && addr.port() != 6443
+                    && !peer_tcp_ports.contains(&addr.port())
+                {
+                    peer_tcp_ports.push(addr.port());
+                }
+                if let Some(addr) = raft_addr
+                    && addr.port() != 6443
+                    && !(7500..=7599).contains(&addr.port())
+                    && !peer_tcp_ports.contains(&addr.port())
+                {
+                    peer_tcp_ports.push(addr.port());
+                }
+                let mut local_addrs: Vec<std::net::SocketAddr> = Vec::new();
+                if let Ok(addr) = listen.parse::<std::net::SocketAddr>() {
+                    local_addrs.push(addr);
+                }
+                if let Some(addr) = raft_addr {
+                    local_addrs.push(addr);
+                }
+                let collect = |raft: &Option<Arc<tachyk_raft::RaftNode>>| {
+                    let raft_peers: Vec<std::net::SocketAddr> = raft
+                        .as_ref()
+                        .map(|r| r.peers().into_iter().map(|p| p.raft_addr).collect())
+                        .unwrap_or_default();
+                    let wg: Vec<std::net::SocketAddr> =
+                        tachyk_net::peers_from_wg_mesh_store(&store, None)
+                            .into_iter()
+                            .map(|p| p.endpoint)
+                            .collect();
+                    tachyk_net::cluster_peer_set(
+                        &raft_peers,
+                        &local_addrs,
+                        &wg,
+                        &host_firewall_peers,
+                    )
+                };
+                let initial_peers = collect(&active_raft);
+                let fw_cfg = tachyk_net::HostFirewallConfig {
+                    ssh_tcp_ports: ssh_ports,
+                    node_port_range,
+                    peer_tcp_ports,
+                    cluster_peers: initial_peers.clone(),
+                    ..Default::default()
+                };
+                tachyk_net::apply_host_firewall(&fw_cfg).map_err(|e| {
+                    format!("--host-firewall could not install the nftables ruleset: {e}")
+                })?;
+                println!(
+                    "tachyk host firewall active (inet tachyk_host_fw, default-deny inbound, cluster peers: {})",
+                    initial_peers.len()
+                );
+                let fw_raft = active_raft.clone();
+                let fw_store = Arc::clone(&store);
+                let fw_local = local_addrs.clone();
+                let fw_extra = host_firewall_peers.clone();
+                let mut fw_stop = stop_tx.subscribe();
+                tokio::spawn(async move {
+                    let mut last = initial_peers;
+                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                    loop {
+                        tokio::select! {
+                            _ = fw_stop.recv() => break,
+                            _ = tick.tick() => {
+                                let raft_peers: Vec<std::net::SocketAddr> = fw_raft
+                                    .as_ref()
+                                    .map(|r| r.peers().into_iter().map(|p| p.raft_addr).collect())
+                                    .unwrap_or_default();
+                                let wg: Vec<std::net::SocketAddr> =
+                                    tachyk_net::peers_from_wg_mesh_store(&fw_store, None)
+                                        .into_iter()
+                                        .map(|p| p.endpoint)
+                                        .collect();
+                                let now = tachyk_net::cluster_peer_set(
+                                    &raft_peers,
+                                    &fw_local,
+                                    &wg,
+                                    &fw_extra,
+                                );
+                                if now != last {
+                                    match tachyk_net::update_cluster_peers(&now) {
+                                        Ok(()) => last = now,
+                                        Err(e) => eprintln!("tachyk host firewall peer update failed: {e}"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let mut bg_tasks = Vec::new();
+            if let (Some(cert_p), Some(ca_p)) = (cli.tls_cert.clone(), tls_client_ca.clone()) {
+                let st_rep = Arc::clone(&store);
+                let raft_rep = active_raft.clone();
+                let api_report_resolver = api_cert_resolver.clone();
+                let raft_report_resolver = raft_cert_resolver.clone();
+                let mut rx_stop_rep = stop_tx.subscribe();
+                let node_label = node_id
+                    .map(|id| format!("node-{id}"))
+                    .unwrap_or_else(|| "standalone".to_string());
+                let has_raft = raft_rep.is_some();
+                bg_tasks.push(tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(cert_poll);
+                    let mut last_payload: Option<Vec<u8>> = None;
+                    loop {
+                        tokio::select! {
+                            _ = rx_stop_rep.recv() => break,
+                            _ = ca_reload_rx.changed() => {}
+                            _ = tick.tick() => {}
+                        }
+                        let state = st_rep
+                            .get(tachyk_security::CLUSTER_CA_ROTATION_STATE_KEY.as_bytes())
+                            .and_then(|e| {
+                                serde_json::from_slice::<tachyk_security::CaRotationState>(&e.value)
+                                    .ok()
+                            });
+                        let report_ca_dir = ca_p
+                            .parent()
+                            .map_or_else(|| ca_p.clone(), |d| d.to_path_buf());
+                        let evaluated = match api_report_resolver.as_ref() {
+                            Some(res) => tachyk_security::evaluate_loaded_node_ca_status(
+                                &node_label,
+                                "apiserver",
+                                &report_ca_dir,
+                                res.ca_bundle_fingerprints(),
+                                &res.leaf_cert_der(),
+                                state.as_ref(),
+                            ),
+                            None => tachyk_security::evaluate_node_ca_status(
+                                &node_label,
+                                "apiserver",
+                                &ca_p,
+                                &cert_p,
+                                state.as_ref(),
+                            ),
+                        };
+                        let Ok(status) = evaluated else {
+                            continue;
+                        };
+                        let Ok(bytes) = serde_json::to_vec(&status) else {
+                            continue;
+                        };
+                        let should_publish = last_payload.as_deref() != Some(bytes.as_slice())
+                            || state.as_ref().is_some_and(|s| {
+                                s.phase == tachyk_security::CaRotationPhase::Prepared
+                            });
+                        if !should_publish {
+                            continue;
+                        }
+                        let key = tachyk_security::node_ca_status_key(
+                            tachyk_security::CLUSTER_CA_ROTATION_NODES_PREFIX,
+                            &node_label,
+                            "apiserver",
+                        );
+                        let mut published = false;
+                        if let Some(ref raft) = raft_rep {
+                            if raft
+                                .propose(
+                                    tachyk_raft::RaftCommand::Put {
+                                        key: bytes::Bytes::from(key.into_bytes()),
+                                        value: bytes::Bytes::from(bytes.clone()),
+                                    },
+                                    false,
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                published = true;
+                            }
+                            if has_raft {
+                                let raft_eval = match raft_report_resolver.as_ref() {
+                                    Some(res) => tachyk_security::evaluate_loaded_node_ca_status(
+                                        &node_label,
+                                        "raft",
+                                        &report_ca_dir,
+                                        res.ca_bundle_fingerprints(),
+                                        &res.leaf_cert_der(),
+                                        state.as_ref(),
+                                    )
+                                    .unwrap_or_else(|_| status.clone()),
+                                    None => {
+                                        let mut rs = status.clone();
+                                        rs.component = "raft".to_string();
+                                        rs
+                                    }
+                                };
+                                let mut raft_status = raft_eval;
+                                raft_status.component = "raft".to_string();
+                                if let Ok(rbytes) = serde_json::to_vec(&raft_status) {
+                                    let rkey = tachyk_security::node_ca_status_key(
+                                        tachyk_security::CLUSTER_CA_ROTATION_NODES_PREFIX,
+                                        &node_label,
+                                        "raft",
+                                    );
+                                    let _ = raft
+                                        .propose(
+                                            tachyk_raft::RaftCommand::Put {
+                                                key: bytes::Bytes::from(rkey.into_bytes()),
+                                                value: bytes::Bytes::from(rbytes),
+                                            },
+                                            false,
+                                        )
+                                        .await;
+                                }
+                            }
+                        } else if st_rep.put(key.into_bytes(), bytes.clone()).is_ok() {
+                            published = true;
+                        }
+                        if published {
+                            last_payload = Some(bytes);
+                        }
+                    }
+                }));
+            }
             if scheduler {
                 let mut rx1 = stop_tx.subscribe();
                 bg_tasks.push(tokio::spawn(
@@ -1420,6 +2230,56 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(k8s_addr) = k8s_http {
                 let mut rx_k8s = stop_tx.subscribe();
                 let st_k8s = Arc::clone(&store);
+                {
+                    // Publish the local Raft leader/quorum view for the remediation safety brake.
+                    let brake_store = Arc::clone(&store);
+                    let brake_raft = raft_for_brake.clone();
+                    let mut rx_brake = stop_tx.subscribe();
+                    bg_tasks.push(tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = rx_brake.recv() => break,
+                                _ = ticker.tick() => {
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map_or(0, |d| d.as_millis() as u64);
+                                    let view = match &brake_raft {
+                                        Some(raft) => {
+                                            let st = raft.status();
+                                            let role = st.role.to_string();
+                                            let is_leader = role == "leader";
+                                            tachyk_compat::node_remediation::RaftHealthView {
+                                                mode: "raft".to_string(),
+                                                has_leader: st.leader_id.is_some() || is_leader,
+                                                has_quorum: if is_leader {
+                                                    raft.has_valid_lease()
+                                                } else {
+                                                    st.leader_id.is_some()
+                                                },
+                                                role,
+                                                updated_ms: now_ms,
+                                            }
+                                        }
+                                        None => tachyk_compat::node_remediation::RaftHealthView {
+                                            mode: "standalone".to_string(),
+                                            role: "standalone".to_string(),
+                                            has_leader: true,
+                                            has_quorum: true,
+                                            updated_ms: now_ms,
+                                        },
+                                    };
+                                    tachyk_compat::node_remediation::publish_raft_health_view(
+                                        &brake_store,
+                                        &view,
+                                    );
+                                }
+                            }
+                        }
+                    }));
+                }
                 let mut bearer_tokens = std::collections::HashMap::new();
                 for pair in &k8s_tokens {
                     if let Some((tok, subj)) = pair.split_once('=')
@@ -1464,20 +2324,41 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     (None, None) => None,
                 };
+                if k8s_trust_proxy_headers && (k8s_tls_cfg.is_none() || tls_client_ca.is_none()) {
+                    return Err(
+                        "--k8s-trust-proxy-headers requires --tls-cert, --tls-key, and --tls-client-ca to verify the authenticating reverse proxy"
+                            .into(),
+                    );
+                }
+                let has_configured_tokens = !bearer_tokens.is_empty();
                 let effective_k8s_auth = if k8s_rbac.is_some() || oidc_auth.is_some() {
                     let eng =
                         k8s_rbac.unwrap_or_else(tachyk_security::RbacEngine::with_default_roles);
-                    let trust_remote_user = bearer_tokens.is_empty() && oidc_auth.is_none();
                     Some(tachyk_compat::http_shim::HttpAuthConfig {
                         rbac: eng,
-                        trust_remote_user,
+                        trust_remote_user: k8s_trust_proxy_headers,
                         bearer_tokens,
                         oidc: oidc_auth,
                     })
                 } else {
                     None
                 };
+                if !insecure_cleartext_http
+                    && (k8s_tls_cfg.is_none() || effective_k8s_auth.is_none())
+                {
+                    return Err(
+                        "--k8s-http requires TLS (--tls-cert, --tls-key, --tls-client-ca) and RBAC/authentication (--rbac or --oidc-issuer-url/--oidc-client-id). Pass --insecure-cleartext-http only for isolated local development or tests."
+                            .into(),
+                    );
+                }
+                let k8s_scheme = if k8s_tls_cfg.is_some() {
+                    "https"
+                } else {
+                    "http"
+                };
                 let k8s_cfg = tachyk_compat::http_shim::HttpShimConfig {
+                    tls_config: k8s_tls_cfg,
+                    ktls_mode: effective_ktls,
                     auth: effective_k8s_auth,
                     wg_mesh: wg_mesh_registry.clone(),
                     multi_tenancy_isolation,
@@ -1490,22 +2371,61 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     spiffe_ca: Some(spiffe_ca),
                     enable_pod_mtls,
                     node_remediation: node_remediation_cfg.clone(),
+                    io_uring_net: io_uring_net_reactor.clone(),
+                    default_pod_security_level: pod_security_default_level.parse().map_err(
+                        |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, e),
+                    )?,
+                    pod_security_exempt_namespaces: pod_security_exempt_namespaces.clone(),
+                    default_seccomp_runtime_default,
+                    default_user_namespaces: match default_user_namespaces
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "auto" => tachyk_compat::http_shim::probe_user_namespaces_supported(),
+                        "always" | "true" | "on" => true,
+                        "never" | "false" | "off" => false,
+                        other => {
+                            return Err(format!(
+                                "invalid --default-user-namespaces '{other}' (expected auto, always, or never)"
+                            )
+                            .into());
+                        }
+                    },
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
                 let join_port = listen.rsplit_once(':').map(|(_, p)| p).unwrap_or("7443");
-                println!("tachyk k8s HTTP(S)/JSON shim listening on http(s)://{k8s_addr}");
-                if let Some(tok) = k8s_tokens
-                    .iter()
-                    .filter_map(|p| p.trim().split_once('='))
-                    .map(|(t, _)| t.trim())
-                    .find(|t| !t.is_empty())
-                {
+                println!("tachyk k8s HTTP(S)/JSON shim listening on {k8s_scheme}://{k8s_addr}");
+                if has_configured_tokens {
                     println!(
-                        "Join worker node: tachyk join --url {advertised_ip}:{join_port} --token {tok}"
+                        "Join worker node: tachyk join --url {advertised_ip}:{join_port} --token <configured-token>"
                     );
                 } else {
                     println!("Join worker node: tachyk join --url {advertised_ip}:{join_port}");
+                }
+                let cp_mode: tachyk_agent::cloud_metadata::CloudProviderMode =
+                    cloud_provider.parse().map_err(|e: String| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                    })?;
+                if cp_mode == tachyk_agent::cloud_metadata::CloudProviderMode::OpenStack {
+                    let os_cfg = tachyk_compat::openstack::OpenStackConfig::load(
+                        openstack_clouds_file.as_deref(),
+                        openstack_cloud.as_deref(),
+                        openstack_region.as_deref(),
+                    )?;
+                    let keystone =
+                        std::sync::Arc::new(tachyk_compat::openstack::KeystoneClient::new(os_cfg)?);
+                    let nova =
+                        std::sync::Arc::new(tachyk_compat::openstack::NovaClient::new(keystone));
+                    println!("openstack Nova node lifecycle controller enabled");
+                    bg_tasks.push(
+                        tachyk_compat::openstack::spawn_openstack_node_lifecycle_controller(
+                            std::sync::Arc::clone(&st_k8s),
+                            nova,
+                            std::time::Duration::from_secs(15),
+                        ),
+                    );
                 }
                 bg_tasks.push(tokio::spawn(async move {
                     if let Err(e) = tachyk_compat::http_shim::serve_k8s_http_shim_with_config(
@@ -1532,17 +2452,50 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         Some(p) => Some(tachyk_store::backup::BackupEncryptionKey::from_file(p)?),
                         None => None,
                     };
+                    let tiered = s3_backup_keep_last.is_some()
+                        || s3_backup_keep_hourly.is_some()
+                        || s3_backup_keep_daily.is_some()
+                        || s3_backup_keep_weekly.is_some();
+                    let s3_backup_retention_policy = if tiered {
+                        let policy = tachyk_store::backup::RetentionPolicy {
+                            keep_last: s3_backup_keep_last,
+                            keep_hourly: s3_backup_keep_hourly,
+                            keep_daily: s3_backup_keep_daily,
+                            keep_weekly: s3_backup_keep_weekly,
+                        };
+                        policy.validate()?;
+                        Some(policy)
+                    } else {
+                        None
+                    };
+                    let s3_backup_object_lock = match s3_backup_object_lock_days {
+                        Some(days) if days > 0 => Some((
+                            tachyk_store::backup::ObjectLockMode::parse(
+                                &s3_backup_object_lock_mode,
+                            )?,
+                            days,
+                        )),
+                        Some(_) => {
+                            return Err(
+                                "--s3-backup-object-lock-days must be greater than zero".into()
+                            );
+                        }
+                        None => None,
+                    };
                     let schedule_cfg = tachyk_store::backup::BackupScheduleConfig {
                         s3: tachyk_store::backup::S3ClientConfig {
                             endpoint: s3_backup_endpoint.clone(),
                             region: s3_backup_region.clone(),
                             force_path_style: None,
+                            ca_file: s3_backup_ca_file.clone(),
                             ..tachyk_store::backup::S3ClientConfig::default()
                         },
                         bucket: bucket.clone(),
                         prefix: s3_backup_prefix.clone(),
                         interval,
                         retention: s3_backup_retention,
+                        retention_policy: s3_backup_retention_policy,
+                        object_lock: s3_backup_object_lock,
                         encryption_key,
                         cipher: tachyk_store::backup::BackupCipher::Aes256Gcm,
                         credentials,
@@ -1661,9 +2614,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = stop_tx_sig.send(());
             });
 
+            let raft_failure = Arc::new(std::sync::Mutex::new(None::<String>));
+            let reported_failure = Arc::clone(&raft_failure);
             server
                 .serve(async move {
-                    let _ = rx_srv.recv().await;
+                    tokio::select! {
+                        biased;
+                        failure = async move {
+                            match raft_exit_rx {
+                                Some(rx) => rx.await.unwrap_or_else(|_| {
+                                    "Raft task terminated unexpectedly".to_string()
+                                }),
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let mut slot = reported_failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *slot = Some(failure);
+                        }
+                        _ = rx_srv.recv() => {}
+                    }
                 })
                 .await?;
             let _ = stop_tx.send(());
@@ -1675,6 +2646,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(h) = raft_handle {
                 let _ = h.await;
+            }
+            let failure = raft_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(failure) = failure {
+                return Err(failure.into());
             }
             return Ok(());
         }
@@ -1767,7 +2745,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Commands::Cert { cmd } => {
-            sec_cli::run_cert_cmd(cmd)?;
+            let tls_opts = sec_cli::ClientTlsOpts {
+                ca: cli.tls_ca.clone(),
+                cert: cli.tls_cert.clone(),
+                key: cli.tls_key.clone(),
+                server_name: cli.tls_server_name.clone(),
+            };
+            sec_cli::run_cert_cmd(cmd, &cli.data_dir, cli.addr.as_deref(), &tls_opts).await?;
+        }
+        Commands::Kubeconfig {
+            ca_dir,
+            cell,
+            server,
+            context,
+            out,
+            merge,
+        } => {
+            sec_cli::run_kubeconfig_cmd(&cli.data_dir, ca_dir, cell, server, context, out, merge)?;
         }
         Commands::Spiffe { cmd } => {
             sec_cli::run_spiffe_cmd(&cli.data_dir, cmd)?;
@@ -1777,6 +2771,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Cell { cmd } => {
             cell_cli::run_cell_cmd(&cli.data_dir, cmd).await?;
+        }
+        Commands::Platform { cmd } => {
+            platform_cli::run_platform_cmd(cmd)?;
         }
         Commands::Playground { cmd } => {
             playground_cli::run_playground_cmd(&cli.data_dir, cmd).await?;
@@ -1840,6 +2837,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overlay_interface,
             overlay_port,
             overlay_wg_key_file,
+            pod_mtu,
+            overlay_mtu,
             wg_auto_mesh,
             wg_relay,
             wg_relay_addr,
@@ -1859,7 +2858,36 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             npd_memory_pressure_pct,
             npd_pid_pressure_pct,
             npd_oom_burst_threshold,
+            cloud_provider,
+            failure_domain,
+            strict_kernel,
+            apply_kernel_sysctls,
         } => {
+            if apply_kernel_sysctls {
+                let results = tachyk_api::apply_kernel_hardening_sysctls(true);
+                for r in &results {
+                    if !r.applied {
+                        eprintln!("kernel sysctl {}: {}", r.key, r.detail);
+                    }
+                }
+            }
+            if strict_kernel {
+                let eval = tachyk_api::KernelSecurityInventory::probe().evaluate_strict();
+                if !eval.passed {
+                    return Err(format!(
+                        "--strict-kernel refused agent startup; missing required Linux kernel security features:\n  - {}",
+                        eval.failures.join("\n  - ")
+                    )
+                    .into());
+                }
+                let _ = tachyk_api::apply_process_non_dumpable();
+                let _ = tachyk_api::apply_mdwe();
+            }
+            let cp_mode: tachyk_agent::cloud_metadata::CloudProviderMode =
+                cloud_provider.parse().map_err(|e: String| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                })?;
+            agent_cli::set_cloud_provider_cli(cp_mode);
             agent_cli::set_node_problem_detector_cli(
                 tachyk_agent::node_problem_detector::NodeProblemDetectorConfig {
                     enabled: node_problem_detector,
@@ -1890,6 +2918,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 overlay_interface,
                 overlay_port,
                 overlay_wg_key_file,
+                pod_mtu,
+                overlay_mtu,
                 None,
                 wg_auto_mesh,
                 wg_relay,
@@ -1898,19 +2928,40 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let addr = cli
                 .addr
                 .ok_or("--addr <uds|tcp> is required for tachyk agent")?;
-            agent_cli::run_agent_command(
-                addr,
-                node,
-                cpu_m,
-                mem_mib,
-                runtime,
-                work_dir,
-                heartbeat_ms,
-                durable,
-                seccomp,
-                landlock,
-            )
-            .await?;
+            let domain = failure_domain::resolve_failure_domain(failure_domain.as_deref(), None)?;
+            if let Some(domain) = domain {
+                let mut labels = std::collections::BTreeMap::new();
+                labels.insert(failure_domain::ZONE_LABEL.to_string(), domain);
+                agent_cli::run_agent_command_with_ip(
+                    addr,
+                    node,
+                    None,
+                    cpu_m,
+                    mem_mib,
+                    runtime,
+                    work_dir,
+                    heartbeat_ms,
+                    durable,
+                    seccomp,
+                    landlock,
+                    labels,
+                )
+                .await?;
+            } else {
+                agent_cli::run_agent_command(
+                    addr,
+                    node,
+                    cpu_m,
+                    mem_mib,
+                    runtime,
+                    work_dir,
+                    heartbeat_ms,
+                    durable,
+                    seccomp,
+                    landlock,
+                )
+                .await?;
+            }
         }
         Commands::BenchAgent {
             pods,
@@ -1935,6 +2986,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             sockmap,
             ebpf_lb,
             ebpf_policy,
+            xdp_nodeport,
+            xdp_iface,
         } => {
             let addr = cli
                 .addr
@@ -1949,6 +3002,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 sockmap,
                 ebpf_lb,
                 ebpf_policy,
+                xdp_nodeport,
+                xdp_iface,
             )
             .await?;
         }
@@ -1990,6 +3045,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overlay_interface,
             overlay_port,
             overlay_wg_key_file,
+            pod_mtu,
+            overlay_mtu,
             wg_auto_mesh,
             wg_relay,
             wg_relay_addr,
@@ -2009,10 +3066,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             npd_memory_pressure_pct,
             npd_pid_pressure_pct,
             npd_oom_burst_threshold,
+            cloud_provider,
             peer,
             node_id,
             raft_addr,
+            raft_mtls,
+            ktls,
+            failure_domain,
         } => {
+            let cp_mode: tachyk_agent::cloud_metadata::CloudProviderMode =
+                cloud_provider.parse().map_err(|e: String| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                })?;
+            agent_cli::set_cloud_provider_cli(cp_mode);
+            let failure_domain = failure_domain::resolve_failure_domain(
+                failure_domain.as_deref(),
+                Some(&cli.data_dir),
+            )?;
             agent_cli::set_node_problem_detector_cli(
                 tachyk_agent::node_problem_detector::NodeProblemDetectorConfig {
                     enabled: node_problem_detector,
@@ -2043,6 +3113,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 overlay_interface,
                 overlay_port,
                 overlay_wg_key_file,
+                pod_mtu,
+                overlay_mtu,
                 node_ip.as_deref(),
                 wg_auto_mesh,
                 wg_relay,
@@ -2074,6 +3146,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or_else(|| format!("invalid --label '{item}': expected KEY=VALUE"))?;
                     parsed_labels.insert(k.to_string(), v.to_string());
                 }
+                if let Some(domain) = &failure_domain {
+                    parsed_labels.insert(failure_domain::ZONE_LABEL.to_string(), domain.clone());
+                }
                 agent_cli::run_agent_command_with_ip(
                     clean_addr,
                     effective_name,
@@ -2097,14 +3172,21 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
                     std::net::SocketAddr::new(ip, port)
                 });
-                let resp = tachyk_raft::rpc::send_one_shot_rpc(
+                let resp = send_membership_rpc(
+                    MembershipTls {
+                        tls_ca: cli.tls_ca.as_deref(),
+                        tls_cert: cli.tls_cert.as_deref(),
+                        tls_key: cli.tls_key.as_deref(),
+                        server_name: cli.tls_server_name.as_str(),
+                    },
+                    raft_mtls,
+                    &ktls,
                     peer,
-                    &tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
+                    tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
                         add: true,
                         node_id,
                         raft_addr: Some(member_addr),
                     },
-                    std::time::Duration::from_secs(5),
                 )
                 .await?;
                 match resp {
@@ -2112,6 +3194,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         println!(
                             "joined node_id={node_id} raft_addr={member_addr} via peer={peer}"
                         );
+                        if let Some(domain) = &failure_domain {
+                            failure_domain::persist_failure_domain(&cli.data_dir, domain)?;
+                            println!(
+                                "failure domain {domain} saved to {}; the server publishes it as Raft member metadata when started with the same --data-dir",
+                                cli.data_dir
+                                    .join(failure_domain::FAILURE_DOMAIN_FILE)
+                                    .display()
+                            );
+                        }
                     }
                     tachyk_raft::rpc::RaftRpc::MembershipChangeResp {
                         ok: false, error, ..
@@ -2124,15 +3215,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 return Err("specify either --url <control-plane:port> for worker join or --peer <addr> --node-id <id> for Raft join".into());
             }
         }
-        Commands::Leave { node_id, peer } => {
-            let resp = tachyk_raft::rpc::send_one_shot_rpc(
+        Commands::Leave {
+            node_id,
+            peer,
+            raft_mtls,
+            ktls,
+        } => {
+            let resp = send_membership_rpc(
+                MembershipTls {
+                    tls_ca: cli.tls_ca.as_deref(),
+                    tls_cert: cli.tls_cert.as_deref(),
+                    tls_key: cli.tls_key.as_deref(),
+                    server_name: cli.tls_server_name.as_str(),
+                },
+                raft_mtls,
+                &ktls,
                 peer,
-                &tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
+                tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
                     add: false,
                     node_id,
                     raft_addr: None,
                 },
-                std::time::Duration::from_secs(5),
             )
             .await?;
             match resp {
@@ -2153,8 +3256,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Cluster { cmd } => {
             raft_cli::run_cluster_cmd(cli.addr.as_deref(), cmd).await?;
         }
+        Commands::Maintenance { cmd } => {
+            let tls = upgrade::UpgradeTls {
+                ca: cli.tls_ca.clone(),
+                cert: cli.tls_cert.clone(),
+                key: cli.tls_key.clone(),
+                server_name: cli.tls_server_name.clone(),
+            };
+            upgrade::with_upgrade_tls(
+                tls,
+                maintenance::run_maintenance_cmd(&cli.data_dir, cli.addr.as_deref(), cmd),
+            )
+            .await?;
+        }
         Commands::Upgrade { cmd } => {
             upgrade::run_upgrade_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Verify(args) => {
+            verify_cli::run_verify_cmd(args)?;
         }
         Commands::BenchRaft {
             addrs,
@@ -2297,19 +3416,51 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             format,
             api,
             strict,
+            security,
+            profile,
+            fail_on,
             baseline,
             compare,
             allowlist,
             output,
         } => {
+            if security {
+                let ctx = doctor_security::SecurityContext::discover(
+                    explicit_data_dir(&cli.data_dir),
+                    api,
+                    cli.tls_cert.clone(),
+                );
+                let code = doctor_security::run(&ctx, &format, strict)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
+            if let Some(profile) = profile {
+                if baseline.is_some() || compare.is_some() {
+                    return Err("--profile cannot be combined with --baseline or --compare".into());
+                }
+                doctor_hardening::run_profile(doctor_hardening::ProfileOptions {
+                    profile,
+                    format,
+                    fail_on: fail_on.unwrap_or_else(|| "fail".to_string()),
+                    data_dir: explicit_data_dir(&cli.data_dir),
+                    api,
+                    tls_ca: cli.tls_ca.clone(),
+                })
+                .await?;
+                return Ok(());
+            }
             let opts = doctor_cli::DoctorOptions {
                 format,
                 data_dir: explicit_data_dir(&cli.data_dir),
+                addr: cli.addr.clone(),
                 api,
                 strict,
                 tls_ca: cli.tls_ca.clone(),
                 tls_cert: cli.tls_cert.clone(),
                 tls_key: cli.tls_key.clone(),
+                tls_server_name: Some(cli.tls_server_name.clone()),
             };
             if baseline.is_some() || compare.is_some() {
                 let code = doctor_baseline::run(
@@ -2354,7 +3505,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             })
             .await?;
         }
-        Commands::Status => {
+        Commands::Status { format } => {
+            if format == "json" {
+                let tls = sec_cli::ClientTlsOpts {
+                    ca: cli.tls_ca.clone(),
+                    cert: cli.tls_cert.clone(),
+                    key: cli.tls_key.clone(),
+                    server_name: cli.tls_server_name.clone(),
+                };
+                failure_domain::run_status_json(
+                    cli.addr.as_deref(),
+                    &cli.data_dir,
+                    explicit_data_dir(&cli.data_dir).is_some() || cli.addr.is_none(),
+                    &tls,
+                )
+                .await?;
+                return Ok(());
+            } else if format != "text" {
+                return Err(
+                    format!("unsupported --format '{format}' (expected 'text' or 'json')").into(),
+                );
+            }
             let (label, st) = if let Some(addr) = &cli.addr {
                 let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
                 (addr.clone(), client.status().await?)
@@ -2379,6 +3550,30 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("fallocate_prealloc:   {}", wr.fallocate_prealloc);
             }
             println!("allocator:            mimalloc");
+            if cli.addr.is_none()
+                && let Ok(store) = Store::open(&cli.data_dir, StoreConfig::default())
+            {
+                match tachyk_compat::node_remediation::load_brake_state(&store) {
+                    Some(brake) => {
+                        println!(
+                            "remediation_brake:    {} (RemediationPaused={}, reason={})",
+                            if brake.paused { "paused" } else { "active" },
+                            brake.status,
+                            brake.reason
+                        );
+                        println!(
+                            "remediation_unhealthy: {} of {} node(s)",
+                            brake.unhealthy_nodes, brake.total_nodes
+                        );
+                        if brake.paused {
+                            println!("remediation_brake_msg: {}", brake.message);
+                        }
+                    }
+                    None => println!(
+                        "remediation_brake:    not evaluated (automatic remediation disabled or not started)"
+                    ),
+                }
+            }
             println!(
                 "os_capabilities:      cpus={} reuseport={} quickack={} timerslack_1ns={} core_pinning={} thp_madvise={}",
                 caps.cpu_count,
@@ -2419,6 +3614,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             s3_region,
             s3_credentials_file,
             s3_path_style,
+            s3_ca_file,
             json,
         } => {
             if let Some(source) = source {
@@ -2431,6 +3627,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     s3_region,
                     s3_credentials_file,
                     s3_path_style,
+                    s3_ca_file,
                     json,
                 )
                 .await?;
@@ -3377,4 +4574,45 @@ fn explicit_data_dir(data_dir: &std::path::Path) -> Option<PathBuf> {
         s == "--data-dir" || s.starts_with("--data-dir=")
     }) || std::env::var_os("TACHYK_DATA_DIR").is_some_and(|v| !v.is_empty());
     explicit.then(|| data_dir.to_path_buf())
+}
+
+/// Parses a comma-separated TCP port list for the host firewall; "off" or empty disables it.
+fn parse_host_firewall_ports(value: &str) -> Result<Vec<u16>, String> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|p| {
+            p.trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| format!("invalid host firewall port {:?}", p.trim()))
+        })
+        .collect()
+}
+
+/// Parses a host firewall port range "START-END"; "off" or empty disables the range.
+fn parse_host_firewall_range(value: &str) -> Result<Option<(u16, u16)>, String> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let (start, end) = value.split_once('-').ok_or_else(|| {
+        format!("invalid host firewall port range {value:?} (expected START-END or off)")
+    })?;
+    let start = start
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("invalid host firewall port range start in {value:?}"))?;
+    let end = end
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("invalid host firewall port range end in {value:?}"))?;
+    if start == 0 || end == 0 || start > end {
+        return Err(format!("invalid host firewall port range {value:?}"));
+    }
+    Ok(Some((start, end)))
 }
