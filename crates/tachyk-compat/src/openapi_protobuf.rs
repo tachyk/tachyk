@@ -7,17 +7,21 @@
 
 use serde_json::Value;
 
+/// Response Content-Type for the protobuf document. kube-openapi answers with the dotted
+/// spelling even when the request used `@`, because client-go parses the response
+/// Content-Type with Go's mime.ParseMediaType, which rejects `@` in the subtype
+/// ("mime: unexpected content after media subtype").
 pub(crate) const OPENAPI_PROTOBUF_CONTENT_TYPE: &str =
-    "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
-
-/// Older drafts and some tools spell the same media type with a dot instead of `@`.
-const OPENAPI_PROTOBUF_CONTENT_TYPE_DOT: &str =
     "application/com.github.proto-openapi.spec.v2.v1.0+protobuf";
+
+/// client-go sends this spelling in the Accept header.
+const OPENAPI_PROTOBUF_ACCEPT_AT: &str =
+    "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
 
 /// True when an Accept header asks for the protobuf OpenAPI v2 document.
 pub(crate) fn accepts_openapi_protobuf(accept: &str) -> bool {
     accept.contains(OPENAPI_PROTOBUF_CONTENT_TYPE)
-        || accept.contains(OPENAPI_PROTOBUF_CONTENT_TYPE_DOT)
+        || accept.contains(OPENAPI_PROTOBUF_ACCEPT_AT)
 }
 
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
