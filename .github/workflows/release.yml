@@ -4,18 +4,11 @@ on:
   push:
     tags: ["v*"]
 
-# Serialize reruns for the same release tag without interrupting an active
-# build, signing, or publication.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
 jobs:
   build-linux:
-    name: build-linux
     environment: release
     strategy:
       matrix:
@@ -27,12 +20,9 @@ jobs:
             arch: aarch64
             runner: [self-hosted, Linux, X64, hetzner, tachyk]
     runs-on: ${{ matrix.runner }}
-    env:
-      BUILD_TARGET: ${{ matrix.target }}
-      BUILD_ARCH: ${{ matrix.arch }}
     permissions:
       contents: read
-      id-token: write # Obtain the OIDC identity token for keyless Cosign signing.
+      id-token: write
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,12 +59,12 @@ jobs:
           export SOURCE_DATE_EPOCH
           export CARGO_INCREMENTAL=0
           export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
-          cargo zigbuild --release --locked --target "${BUILD_TARGET}.2.36" -p tachyk-cli
+          cargo zigbuild --release --locked --target ${{ matrix.target }}.2.36 -p tachyk-cli
       - name: package
         run: |
-          name="tachyk-${GITHUB_REF_NAME}-linux-${BUILD_ARCH}"
+          name=tachyk-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}
           mkdir "$name"
-          cp "target/${BUILD_TARGET}/release/tachyk" LICENSE NOTICE README.md "$name"/
+          cp target/${{ matrix.target }}/release/tachyk LICENSE NOTICE README.md "$name"/
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - "$name" | gzip -n > "$name.tar.gz"
       - name: install packaging tools
@@ -85,9 +75,9 @@ jobs:
         working-directory: crates/tachyk-cli
         run: |
           version="${GITHUB_REF_NAME#v}"
-          cargo deb --no-build --locked --target "${BUILD_TARGET}" --deb-version "$version" --output ../..
+          cargo deb --no-build --locked --target ${{ matrix.target }} --deb-version "$version" --output ../..
           ln -snf ../../target target
-          cargo generate-rpm --target "${BUILD_TARGET}" --payload-compress gzip --set-metadata "version = \"$version\"" -o ../..
+          cargo generate-rpm --target ${{ matrix.target }} --payload-compress gzip --set-metadata "version = \"$version\"" -o ../..
           rm -f target
           ls -l ../../*.deb ../../*.rpm
       - uses: ./.github/actions/install-cosign
@@ -106,12 +96,11 @@ jobs:
             *.sigstore.json
 
   publish:
-    name: publish
     environment: release
     needs: [build-linux]
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     permissions:
-      contents: write # Publish release files.
+      contents: write
       id-token: write
       attestations: write
     steps:
@@ -139,8 +128,8 @@ jobs:
           upload-release-assets: false
       - name: cyclonedx sbom and slsa provenance
         run: ./scripts/generate-sbom-provenance.sh --out-dir dist-release --version "$GITHUB_REF_NAME" dist-release/*.tar.gz dist-release/SHA256SUMS
-      - uses: ./.github/actions/install-cosign
-      - uses: ./.github/actions/install-gh
+      - uses: $/.github/actions/install-cosign
+      - uses: $/.github/actions/install-gh
       - name: sign
         working-directory: dist-release
         run: |
@@ -181,7 +170,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/breaking-changes.md" --generate-notes ./*.tar.gz ./*.deb ./*.rpm ./SHA256SUMS ./*.spdx.json ./*.cdx.json ./*.intoto.jsonl ./*.sigstore.json
 
   build-macos:
-    name: build-macos
     environment: release
     runs-on: macos-latest
     env:
@@ -189,7 +177,7 @@ jobs:
     continue-on-error: true
     permissions:
       contents: read
-      id-token: write # Obtain the OIDC identity token for keyless Cosign signing.
+      id-token: write
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -276,21 +264,39 @@ jobs:
             *.sigstore.json
 
   publish-macos:
-    name: publish-macos
     environment: release
     needs: [publish, build-macos]
     if: needs.publish.result == 'success' && needs.build-macos.result == 'success'
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     continue-on-error: true
     permissions:
-      contents: write # Publish release files.
+      contents: write
       id-token: write
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml)"
+          if [[ ! "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected an exact stable Rust version in rust-toolchain.toml"
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          export RUSTUP_TOOLCHAIN="$toolchain"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          if [ -z "${CARGO_INCREMENTAL+set}" ]; then
+            echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+          fi
+          if [ -z "${CARGO_TERM_COLOR+set}" ]; then
+            echo CARGO_TERM_COLOR=always >> "$GITHUB_ENV"
+          fi
+          rustc --version --verbose
+          cargo --version
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -304,8 +310,8 @@ jobs:
           ./scripts/generate-sbom-provenance.sh --out-dir dist-darwin --version "$GITHUB_REF_NAME" dist-darwin/*.tar.gz dist-darwin/SHA256SUMS-darwin
           mv "dist-darwin/tachyk-${GITHUB_REF_NAME#v}.intoto.jsonl" "dist-darwin/tachyk-${GITHUB_REF_NAME#v}-darwin.intoto.jsonl"
           mv "dist-darwin/tachyk-${GITHUB_REF_NAME#v}.cdx.json" "dist-darwin/tachyk-${GITHUB_REF_NAME#v}-darwin.cdx.json"
-      - uses: ./.github/actions/install-cosign
-      - uses: ./.github/actions/install-gh
+      - uses: $/.github/actions/install-cosign
+      - uses: $/.github/actions/install-gh
       - name: sign
         working-directory: dist-darwin
         run: |
@@ -340,20 +346,38 @@ jobs:
         run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber ./*.tar.gz ./SHA256SUMS-darwin ./*.cdx.json ./*-darwin.intoto.jsonl ./*.sigstore.json
 
   publish-packages:
-    name: publish-packages
     needs: [publish, publish-macos]
     if: always() && needs.publish.result == 'success'
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     environment: release
     permissions:
-      contents: write # Publish release files.
+      contents: write
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: ./.github/actions/install-gh
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml)"
+          if [[ ! "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected an exact stable Rust version in rust-toolchain.toml"
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          export RUSTUP_TOOLCHAIN="$toolchain"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          if [ -z "${CARGO_INCREMENTAL+set}" ]; then
+            echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+          fi
+          if [ -z "${CARGO_TERM_COLOR+set}" ]; then
+            echo CARGO_TERM_COLOR=always >> "$GITHUB_ENV"
+          fi
+          rustc --version --verbose
+          cargo --version
+      - uses: $/.github/actions/install-gh
       - name: download published checksums
         env:
           GH_TOKEN: ${{ github.token }}
