@@ -799,7 +799,158 @@ pub fn materialize_volumes_from_env(
     let volumes: Vec<PodVolumeSpec> = serde_json::from_str(raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let fs_group = extract_fs_group_from_env(env);
-    materialize_pod_volumes_with_fs_group(volumes_root, &volumes, fs_group)
+    materialize_pod_volumes_with_fs_group(volumes_root, &volumes, fs_group)?;
+    if pod_env_requests_host_users_false(env) {
+        prepare_userns_volume_views(volumes_root, &volumes)?;
+    }
+    Ok(())
+}
+
+fn pod_env_requests_host_users_false(env: &BTreeMap<String, String>) -> bool {
+    env.get("TACHYK_SECURITY_CONTEXT_JSON")
+        .and_then(|raw| serde_json::from_str::<ContainerSecurityContext>(raw).ok())
+        .is_some_and(|sc| sc.host_users == Some(false))
+}
+
+fn volume_is_host_backed(vol: &PodVolumeSpec) -> bool {
+    vol.kind == "hostPath" || vol.kind == "persistentVolumeClaim"
+}
+
+
+fn path_is_mountpoint(path: &Path) -> bool {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let want = canon.to_string_lossy();
+    for line in info.lines() {
+        let mut fields = line.split(' ');
+        let Some(mount_point) = fields.nth(4) else {
+            continue;
+        };
+        let decoded = mount_point
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        if decoded == want {
+            return true;
+        }
+    }
+    false
+}
+
+fn userns_volume_mount_source(volumes_dir: &Path, name: &str, vol_root: PathBuf) -> PathBuf {
+    let view = userns_volume_view_dir(volumes_dir, name);
+    if path_is_mountpoint(&view) {
+        view
+    } else {
+        vol_root
+    }
+}
+
+fn userns_volume_view_dir(volumes_root: &Path, name: &str) -> PathBuf {
+    volumes_root
+        .parent()
+        .unwrap_or(volumes_root)
+        .join("volumes-userns")
+        .join(sanitize_path_component(name))
+}
+
+/// Makes secret, configMap, projected, and emptyDir volumes readable inside a
+/// pod user namespace without changing hostPath ownership.
+///
+/// Prefer an idmapped mount (MOUNT_ATTR_IDMAP) so host inodes stay unchanged.
+/// If idmapped mounts are unavailable, shift ownership only for tachyk-created
+/// pod-private volume directories.
+fn prepare_userns_volume_views(volumes_root: &Path, volumes: &[PodVolumeSpec]) -> io::Result<()> {
+    for vol in volumes {
+        if volume_is_host_backed(vol) || vol.kind == "image" {
+            continue;
+        }
+        let vol_dir = volumes_root.join(sanitize_path_component(&vol.name));
+        let Ok(meta) = fs::symlink_metadata(&vol_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let view = userns_volume_view_dir(volumes_root, &vol.name);
+        #[cfg(target_os = "linux")]
+        {
+            if idmap_rootfs_for_userns(&vol_dir, &view).is_ok() {
+                continue;
+            }
+        }
+        shift_private_volume_owners(&vol_dir)?;
+    }
+    Ok(())
+}
+
+fn shift_private_volume_owners(root: &Path) -> io::Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    shift_one_volume_owner(root)?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            shift_one_volume_owner(&path)?;
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shift_one_volume_owner(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        let uid = meta.uid();
+        let gid = meta.gid();
+        let new_uid = if uid < POD_USERNS_SIZE {
+            POD_USERNS_HOST_BASE + uid
+        } else {
+            uid
+        };
+        let new_gid = if gid < POD_USERNS_SIZE {
+            POD_USERNS_HOST_BASE + gid
+        } else {
+            gid
+        };
+        if new_uid != uid || new_gid != gid {
+            std::os::unix::fs::chown(path, Some(new_uid), Some(new_gid))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 /// Spawns a pod workload using the active runtime backend with isolated workdir,
@@ -1303,7 +1454,11 @@ pub(crate) fn plan_linux_ns_mounts(workdir: &Path, pod: &Pod) -> io::Result<Vec<
             });
             continue;
         }
-        let vol_root = volumes_dir.join(sanitize_path_component(&vm.name));
+        let vol_root = userns_volume_mount_source(
+            &volumes_dir,
+            &vm.name,
+            volumes_dir.join(sanitize_path_component(&vm.name)),
+        );
         let is_image_vol = vol_specs
             .iter()
             .any(|v| v.name == vm.name && v.kind == "image");
@@ -2370,6 +2525,39 @@ pub fn idmap_rootfs_for_userns(_rootfs: &Path, _dest: &Path) -> io::Result<()> {
     Err(io::Error::other("user namespaces require Linux"))
 }
 
+
+/// The pod network namespace is created by the host, so it is owned by the
+/// initial user namespace. Container root inside hostUsers=false therefore
+/// lacks CAP_NET_BIND_SERVICE over that network namespace and cannot bind
+/// ports below 1024. Lower the privileged-port threshold inside this pod
+/// network namespace only.
+fn allow_privileged_port_bind_in_pod_netns(netns_path: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = Path::new(netns_path);
+        let parent_ok = path
+            .parent()
+            .is_some_and(|p| p == Path::new("/var/run/netns") || p == Path::new("/run/netns"));
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::other("pod netns path has no name"))?;
+        if !parent_ok || !name.starts_with("tachyk-") {
+            return Err(io::Error::other(
+                "refusing to change privileged-port sysctl outside a pod network namespace",
+            ));
+        }
+        crate::pod_netlink::in_netns(name, |_nl| {
+            fs::write("/proc/sys/net/ipv4/ip_unprivileged_port_start", b"0\n")
+        })?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = netns_path;
+    }
+    Ok(())
+}
+
 fn pod_requests_host_users_false(pod: &Pod) -> bool {
     pod.runtime_spec
         .env
@@ -2414,6 +2602,16 @@ pub fn write_oci_config_with_template_and_store(
     let mut root_path = overlay.root_path.clone();
     pod_owned.runtime_spec.env.remove("TACHYK_USERNS_IDMAPPED");
     if euid == 0 && pod_requests_host_users_false(&pod_owned) {
+        let host_network = pod_owned
+            .runtime_spec
+            .env
+            .get("TACHYK_HOST_NETWORK")
+            .is_some_and(|v| v == "true");
+        if !host_network
+            && let Some(netns) = pod_owned.runtime_spec.env.get(crate::pod_netns::POD_NETNS_ENV)
+        {
+            let _ = allow_privileged_port_bind_in_pod_netns(netns);
+        }
         let mapped = workdir.join("rootfs-userns");
         let result = idmap_rootfs_for_userns(&overlay.root_path, &mapped);
         #[cfg(target_os = "linux")]
@@ -2991,7 +3189,11 @@ pub fn build_oci_config_json_with_subid(
                 }
                 continue;
             }
-            let vol_root = volumes_dir.join(sanitize_path_component(&vm.name));
+            let vol_root = userns_volume_mount_source(
+                &volumes_dir,
+                &vm.name,
+                volumes_dir.join(sanitize_path_component(&vm.name)),
+            );
             let is_image_vol = vol_specs
                 .iter()
                 .any(|v| v.name == vm.name && v.kind == "image");
@@ -5522,5 +5724,133 @@ mod traversable_dir_tests {
         ensure_container_traversable_dir(&dir);
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o555);
+    }
+
+    #[test]
+    fn userns_volume_prep_never_chowns_hostpath_and_keeps_default_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let volumes = tmp.path().join("volumes");
+        fs::create_dir(&volumes).unwrap();
+
+        let host_file = tmp.path().join("host-secret");
+        fs::write(&host_file, b"host").unwrap();
+        fs::set_permissions(&host_file, fs::Permissions::from_mode(0o440)).unwrap();
+        let host_before = fs::metadata(&host_file).unwrap();
+
+        let secret = volumes.join("sec");
+        fs::create_dir(&secret).unwrap();
+        let secret_file = secret.join("data-1");
+        fs::write(&secret_file, b"s").unwrap();
+        fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o440)).unwrap();
+
+        std::os::unix::fs::symlink(&host_file, volumes.join("hp")).unwrap();
+
+        let vols = vec![
+            PodVolumeSpec {
+                name: "sec".into(),
+                kind: "files".into(),
+                ..Default::default()
+            },
+            PodVolumeSpec {
+                name: "hp".into(),
+                kind: "hostPath".into(),
+                host_path: Some(host_file.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        ];
+        prepare_userns_volume_views(&volumes, &vols).unwrap();
+
+        let host_after = fs::metadata(&host_file).unwrap();
+        assert_eq!(host_before.uid(), host_after.uid());
+        assert_eq!(host_before.gid(), host_after.gid());
+        assert_eq!(host_after.permissions().mode() & 0o777, 0o440);
+
+        let secret_mode = fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(secret_mode, 0o440);
+
+        let view = userns_volume_view_dir(&volumes, "sec");
+        if path_is_mountpoint(&view) {
+            let on_disk = fs::metadata(&secret_file).unwrap();
+            assert_eq!(on_disk.uid(), host_before.uid());
+            assert_eq!(on_disk.gid(), host_before.gid());
+        }
+    }
+
+    #[test]
+    fn fallback_owner_shift_skips_symlinks_and_preserves_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let private = tmp.path().join("private");
+        fs::create_dir(&private).unwrap();
+        let file = private.join("data-1");
+        fs::write(&file, b"s").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o440)).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"o").unwrap();
+        let outside_before = fs::metadata(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, private.join("link")).unwrap();
+
+        let before_uid = fs::metadata(&file).unwrap().uid();
+        let _ = shift_private_volume_owners(&private);
+        let outside_after = fs::metadata(&outside).unwrap();
+        assert_eq!(outside_before.uid(), outside_after.uid());
+        assert_eq!(outside_before.gid(), outside_after.gid());
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o440);
+        if unsafe { libc::geteuid() } == 0 && before_uid < POD_USERNS_SIZE {
+            assert_eq!(
+                fs::metadata(&file).unwrap().uid(),
+                POD_USERNS_HOST_BASE + before_uid
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn privileged_port_sysctl_does_not_change_host_netns() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let host_before =
+            fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start").unwrap();
+        let name = format!("tachyk-porttest-{}", std::process::id());
+        let path = format!("/var/run/netns/{name}");
+        let status = std::process::Command::new("ip")
+            .args(["netns", "add", &name])
+            .status();
+        let Ok(status) = status else { return };
+        if !status.success() {
+            return;
+        }
+        let result = allow_privileged_port_bind_in_pod_netns(&path);
+        let host_after =
+            fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start").unwrap();
+        let pod_value = std::process::Command::new("ip")
+            .args([
+                "netns",
+                "exec",
+                &name,
+                "cat",
+                "/proc/sys/net/ipv4/ip_unprivileged_port_start",
+            ])
+            .output();
+        let _ = std::process::Command::new("ip")
+            .args(["netns", "del", &name])
+            .status();
+        assert_eq!(
+            host_before, host_after,
+            "host network namespace sysctl changed"
+        );
+        result.expect("pod netns sysctl update");
+        let pod_value = String::from_utf8_lossy(&pod_value.unwrap().stdout)
+            .trim()
+            .to_string();
+        assert_eq!(pod_value, "0");
+
+        let refused = allow_privileged_port_bind_in_pod_netns("/proc/self/ns/net");
+        assert!(refused.is_err());
+        let host_final =
+            fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start").unwrap();
+        assert_eq!(host_before, host_final);
     }
 }
