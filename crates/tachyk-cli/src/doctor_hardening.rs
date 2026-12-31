@@ -3889,6 +3889,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pki = dir.path().join("pki");
         fs::create_dir_all(&pki).unwrap();
+        chmod(&pki, 0o755);
         fs::write(pki.join("ca.crt"), b"c").unwrap();
         chmod(&pki.join("ca.crt"), 0o644);
         let ctx = Context {

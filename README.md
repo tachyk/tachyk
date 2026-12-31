@@ -350,6 +350,7 @@ cargo xtask changelog --check  # validate changelog fragments
 
 ## Documentation
 
+- [Optional KMS v2 Providers](docs/security/kms-providers.md) — HashiCorp Vault Transit (`kms-vault`) and PKCS#11/HSM (`kms-pkcs11`) envelope encryption providers
 - [Security Posture Check (`tachyk doctor --security`)](docs/security/doctor-security.md) — automated cluster audit against tachyk secure-default rules with severity ratings
 
 ### Get started
@@ -381,6 +382,7 @@ cargo xtask changelog --check  # validate changelog fragments
 - Configure the Kubernetes API with TLS and authentication: [Security and Kubernetes Compatibility](docs/security-and-compat.md).
 - Connect single sign-on and map users to roles: [OIDC and RBAC](docs/oidc-sso.md).
 - Isolate teams and tenants: [Cells](docs/cells.md) and [Multi-Tenancy](docs/multi-tenancy.md).
+- Isolate CI and release runners: [CI Runners and Isolation](docs/ci-runners.md).
 - Encrypt secrets and rotate encryption keys: [Secrets Encryption at Rest](docs/secrets-encryption.md).
 - Encrypt traffic between workloads: [Pod-to-Pod mTLS and SPIFFE](docs/spiffe-mtls.md), or use [Linux Kernel TLS Offload](docs/ktls-offload.md).
 - Send audit logs to a SIEM: [SIEM Audit Log Streaming](docs/audit-streaming.md).

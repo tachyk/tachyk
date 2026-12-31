@@ -1,0 +1,24 @@
+import * as imports from "./index_bg.js";
+export * from "./index_bg.js";
+import * as snippet_0 from "./snippets/worker-7b14e0639c5cc14f/inline0.js";
+import * as snippet_1 from "./snippets/worker-sys-553cbe51cecca25d/inline0.js";
+import wkmod from "./index_bg.wasm";
+
+const instance = new WebAssembly.Instance(wkmod, {
+  "./index_bg.js": imports,
+  "./snippets/worker-7b14e0639c5cc14f/inline0.js": snippet_0,
+  "./snippets/worker-sys-553cbe51cecca25d/inline0.js": snippet_1,
+});
+imports.__wbg_set_wasm(instance.exports);
+if (typeof instance.exports.__wbindgen_start === "function") {
+  instance.exports.__wbindgen_start();
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    return await imports.fetch(request, env, ctx);
+  },
+  async scheduled(event, env, ctx) {
+    return await imports.scheduled(event, env, ctx);
+  },
+};
