@@ -2310,6 +2310,15 @@ fn ensure_userns_bind_mount_targets(root: &Path, config_json: &str) -> io::Resul
     let Some(mounts) = cfg.get("mounts").and_then(|m| m.as_array()) else {
         return Ok(());
     };
+    // Host mkdir on an idmapped root fails with EOVERFLOW. When the root is an
+    // idmapped copy, create missing bind-mount targets on the underlying copy.
+    let create_root = root
+        .parent()
+        .map(|parent| parent.join("rootfs-userns-copy"))
+        .filter(|copy| {
+            root.file_name().and_then(|n| n.to_str()) == Some("rootfs-userns") && copy.is_dir()
+        })
+        .unwrap_or_else(|| root.to_path_buf());
     for mount in mounts {
         let Some(dest) = mount.get("destination").and_then(|v| v.as_str()) else {
             continue;
@@ -2333,7 +2342,7 @@ fn ensure_userns_bind_mount_targets(root: &Path, config_json: &str) -> io::Resul
         let source = mount.get("source").and_then(|v| v.as_str()).unwrap_or("");
         let source_is_dir =
             kind != "bind" || fs::metadata(source).map(|m| m.is_dir()).unwrap_or(true);
-        let mut current = root.to_path_buf();
+        let mut current = create_root.clone();
         let parts: Vec<&str> = dest.split('/').filter(|p| !p.is_empty()).collect();
         for (idx, part) in parts.iter().enumerate() {
             current.push(part);
@@ -2352,6 +2361,92 @@ fn ensure_userns_bind_mount_targets(root: &Path, config_json: &str) -> io::Resul
             }
         }
     }
+    Ok(())
+}
+
+/// The rebuilt overlay presents idmapped lower-layer owners already shifted into
+/// the pod host uid range. Copying that view and idmapping the copy would shift
+/// those owners again, so they appear as overflow uid 65534. Undo the shift on
+/// the pod-private copy before idmapping it.
+#[cfg(target_os = "linux")]
+fn unshift_pod_userns_owners(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    let base = POD_USERNS_HOST_BASE;
+    let end = base.saturating_add(POD_USERNS_SIZE);
+    let uid = meta.uid();
+    let gid = meta.gid();
+    let new_uid = if uid >= base && uid < end {
+        Some(uid - base)
+    } else {
+        None
+    };
+    let new_gid = if gid >= base && gid < end {
+        Some(gid - base)
+    } else {
+        None
+    };
+    if new_uid.is_some() || new_gid.is_some() {
+        std::os::unix::fs::lchown(path, new_uid.or(Some(uid)), new_gid.or(Some(gid)))?;
+    }
+    if meta.file_type().is_dir() {
+        for entry in fs::read_dir(path)? {
+            unshift_pod_userns_owners(&entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Replace a rebuilt overlay root with an idmapped copy of that tree.
+///
+/// When the kernel cannot idmap an overlay mount, the rebuilt overlay keeps an
+/// unmapped upper directory. The merged root directory then rejects writes from
+/// the pod user namespace with EACCES, even when the upper directory is owned by
+/// the pod uid range. Subdirectories copied up from idmapped lower layers stay
+/// writable. Copy the merged tree into the pod work directory and idmap that
+/// copy, which is a normal filesystem mount and accepts the idmap.
+#[cfg(target_os = "linux")]
+fn materialize_idmapped_overlay_copy(workdir: &Path) -> io::Result<()> {
+    let merged = workdir.join("rootfs-userns");
+    let copy = workdir.join("rootfs-userns-copy");
+    if copy.exists() {
+        detach_mount_path(&copy);
+        fs::remove_dir_all(&copy)?;
+    }
+    copy_tree_preserve(&merged, &copy)?;
+    unshift_pod_userns_owners(&copy)?;
+    detach_mount_path(&merged);
+    idmap_rootfs_for_userns(&copy, &merged)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_tree_preserve(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = fs::symlink_metadata(src)?;
+    let ftype = meta.file_type();
+    if ftype.is_symlink() {
+        let target = fs::read_link(src)?;
+        std::os::unix::fs::symlink(&target, dst)?;
+        let _ = std::os::unix::fs::lchown(dst, Some(meta.uid()), Some(meta.gid()));
+        return Ok(());
+    }
+    if ftype.is_dir() {
+        fs::create_dir(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree_preserve(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        std::os::unix::fs::chown(dst, Some(meta.uid()), Some(meta.gid()))?;
+        return Ok(());
+    }
+    if ftype.is_file() {
+        fs::copy(src, dst)?;
+        fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        std::os::unix::fs::chown(dst, Some(meta.uid()), Some(meta.gid()))?;
+        return Ok(());
+    }
+    // Skip sockets and devices that cannot be recreated safely here.
     Ok(())
 }
 
@@ -2629,6 +2724,7 @@ pub fn write_oci_config_with_template_and_store(
                     ) =>
             {
                 mount_overlay_with_idmapped_layers(&overlay.root_path, workdir)
+                    .and_then(|()| materialize_idmapped_overlay_copy(workdir))
             }
             other => other,
         };
@@ -4264,12 +4360,30 @@ mod oci_tests {
         }
         let bundle = tmp.path().join("bundle");
         fs::create_dir_all(&bundle).unwrap();
-        let result = mount_overlay_with_idmapped_layers(&merged, &bundle);
+        let result = mount_overlay_with_idmapped_layers(&merged, &bundle)
+            .and_then(|()| materialize_idmapped_overlay_copy(&bundle));
         let mapped = bundle.join("rootfs-userns");
-        let write_etc = result
-            .as_ref()
-            .ok()
-            .map(|()| fs::create_dir(mapped.join("etc")));
+        let write_etc = result.as_ref().ok().map(|()| {
+            std::process::Command::new("setpriv")
+                .args([
+                    "--reuid=100000",
+                    "--regid=100000",
+                    "--clear-groups",
+                    "mkdir",
+                ])
+                .arg(mapped.join("etc-from-pod"))
+                .status()
+                .map_err(|e| std::io::Error::other(e.to_string()))
+                .and_then(|status| {
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other(
+                            "pod uid could not create a directory",
+                        ))
+                    }
+                })
+        });
         let image_owner = fs::metadata(mapped.join("image-file"))
             .ok()
             .map(|m| m.uid());
@@ -4282,9 +4396,28 @@ mod oci_tests {
                 .nth(1)
                 .is_some_and(|super_opts| super_opts.split_whitespace().nth(1) == Some("ro"))
         });
+        let mapped_is_overlay = mapped_line.is_some_and(|line| line.contains(" - overlay "));
+        let pod_uid_write = std::process::Command::new("setpriv")
+            .args([
+                "--reuid=100000",
+                "--regid=100000",
+                "--clear-groups",
+                "touch",
+            ])
+            .arg(mapped.join("pod-root-write"))
+            .status()
+            .is_ok_and(|s| s.success());
         detach_user_namespace_mounts(&bundle);
         unmount_overlay_rootfs(&merged);
         result.expect("rebuild overlay from idmapped layers");
+        assert!(
+            !mapped_is_overlay,
+            "fallback rootfs must be an idmapped copy, not the rebuilt overlay whose root rejects pod writes"
+        );
+        assert!(
+            pod_uid_write,
+            "pod user namespace uid must be able to create a file in the root filesystem"
+        );
         write_etc
             .expect("mapped rootfs exists")
             .expect("hostUsers=false rootfs must stay writable so /etc can be created");
