@@ -1825,6 +1825,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "parking_lot",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",
@@ -2492,10 +2493,13 @@ name = "xtask"
 version = "0.5.1"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "reqwest",
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "tar",
+ "tempfile",
  "tokio",
  "x509-parser",
 ]

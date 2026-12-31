@@ -14,3 +14,8 @@ reqwest = { workspace = true, features = ["blocking"] }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 x509-parser = "0.18"
+
+[dev-dependencies]
+flate2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
