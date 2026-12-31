@@ -210,6 +210,10 @@ fn from_crd(entry: &CrdEntry) -> OpenApiResource {
     }
     let is_schemaless_crd = entry.schema.is_none()
         || (preserve_unknown_fields && extra_properties.is_empty() && description.is_none());
+    // CRD schemas published for discovery are frequently partial or use OpenAPI v3
+    // constructs; preserving unknown fields keeps typed clients such as Argo CD
+    // server-side diff from rejecting custom resources.
+    let preserve_unknown_fields = preserve_unknown_fields || entry.schema.is_some();
     OpenApiResource {
         group: entry.group.clone(),
         version: entry.version.clone(),

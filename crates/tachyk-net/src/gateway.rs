@@ -836,6 +836,46 @@ impl GatewayRouter {
 pub fn reconcile_gateway_status(store: &Store, programmed_address: Option<&str>) -> usize {
     let mut updated = 0usize;
 
+    for entry in store.list_prefix(K8S_GATEWAY_CLASSES_PREFIX) {
+        let Ok(mut obj) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        if obj.pointer("/spec/controllerName").and_then(Value::as_str)
+            != Some(TACHYK_GATEWAY_CONTROLLER)
+        {
+            continue;
+        }
+        let already_accepted = obj
+            .pointer("/status/conditions")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|c| {
+                    c.get("type").and_then(Value::as_str) == Some("Accepted")
+                        && c.get("status").and_then(Value::as_str) == Some("True")
+                })
+            });
+        if already_accepted {
+            continue;
+        }
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "status".to_string(),
+                serde_json::json!({
+                    "conditions": [{
+                        "type": "Accepted",
+                        "status": "True",
+                        "reason": "Accepted",
+                        "message": "GatewayClass accepted by tachyk gateway controller"
+                    }]
+                }),
+            );
+            if let Ok(bytes) = serde_json::to_vec(&obj) {
+                let _ = store.put(entry.key.clone(), bytes);
+                updated += 1;
+            }
+        }
+    }
+
     for entry in store.list_prefix(K8S_GATEWAYS_PREFIX) {
         let Ok(mut obj) = serde_json::from_slice::<Value>(&entry.value) else {
             continue;
