@@ -65,7 +65,7 @@ fn validate(file: &str, name: &str, workflow: &Value) -> Result<bool, String> {
         .filter(|(_, s)| {
             let u = uses(s);
             u == expected_action
-                || (expected_action == ACTION && u == "$/.github/actions/isolate-cargo-home")
+                || u == "$/.github/actions/isolate-cargo-home"
         })
         .map(|(i, _)| i)
         .collect();

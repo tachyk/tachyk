@@ -25,8 +25,9 @@ jobs:
           path: build-a-src
           persist-credentials: false
       - name: Isolate Cargo home
-        uses: ./build-a-src/.github/actions/isolate-cargo-home
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: $/.github/actions/isolate-cargo-home
+      - name: Install pinned Rust toolchain
+        uses: $/.github/actions/install-rust
         with:
           toolchain: 1.100.1
       - name: Deterministic build A
@@ -57,8 +58,9 @@ jobs:
           path: completely-different-workspace-b
           persist-credentials: false
       - name: Isolate Cargo home
-        uses: ./completely-different-workspace-b/.github/actions/isolate-cargo-home
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: $/.github/actions/isolate-cargo-home
+      - name: Install pinned Rust toolchain
+        uses: $/.github/actions/install-rust
         with:
           toolchain: 1.100.1
       - name: Deterministic build B
