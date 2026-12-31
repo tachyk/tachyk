@@ -963,7 +963,8 @@ mod tests {
             h.set_size(0);
             h.set_mode(0o500);
             h.set_cksum();
-            b.append_data(&mut h, "restricted", std::io::empty()).unwrap();
+            b.append_data(&mut h, "restricted", std::io::empty())
+                .unwrap();
 
             let mut hs = Header::new_gnu();
             hs.set_entry_type(EntryType::Symlink);
@@ -975,7 +976,10 @@ mod tests {
         }
         unpack_layer_tar(&layer, &rootfs, false).unwrap();
         let mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755, "deferred directory chmod must not follow a symlink outside the unpack root");
+        assert_eq!(
+            mode, 0o755,
+            "deferred directory chmod must not follow a symlink outside the unpack root"
+        );
     }
 
     #[test]
