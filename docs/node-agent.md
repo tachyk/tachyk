@@ -34,6 +34,7 @@ At startup `RuntimeCapabilities::probe()` selects the strongest working backend 
 - **Startup, readiness, and liveness probes (`ProbeRunner`, `PodReadinessRegistry`):**
   - Supports `ProbeAction` for HTTP/HTTPS (`HttpScheme`), TCP socket, and Exec command probes with configurable initial delay, period, timeout, success threshold, and failure threshold (`ProbeSpec`, `PodProbeConfig`).
   - Tracks per-pod readiness transitions in `PodReadinessState` / `PodProbeSnapshot`.
+  - HTTPS `httpGet` probes skip certificate verification by default, matching the kubelet. Pod annotations `probes.tachyk.dev/<probe>-tls-verify`, `-tls-ca`, and `-tls-server-name` enable verification per probe. See [Container Probes and HTTPS Certificate Verification](probes.md).
 
 ## 5. Streaming Backends: `logs`, `exec`, and `port-forward` (`streams.rs`)
 

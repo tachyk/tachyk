@@ -1,0 +1,3 @@
+section: Security
+
+- **HTTPS probe certificate verification**: HTTPS `httpGet` probes and lifecycle hooks can opt in to certificate verification per probe with the pod annotations `probes.tachyk.dev/<probe>-tls-verify: "true"`, an optional CA bundle reference `probes.tachyk.dev/<probe>-tls-ca`, and an optional `probes.tachyk.dev/<probe>-tls-server-name`. Verification checks the chain, validity period, and host name with rustls. The default remains kubelet-compatible and skips verification. Invalid TLS annotations fail the probe instead of falling back to an unverified connection. See [Container Probes and HTTPS Certificate Verification](docs/probes.md).

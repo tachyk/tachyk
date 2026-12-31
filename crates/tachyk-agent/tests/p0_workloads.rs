@@ -230,6 +230,7 @@ async fn p0_init_containers_probes_and_streaming_integration() {
                 path: "/healthz".to_string(),
                 scheme: HttpScheme::Http,
                 headers: BTreeMap::new(),
+                tls: Default::default(),
             })
             .with_timings(
                 Duration::from_millis(5),
