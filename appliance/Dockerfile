@@ -116,3 +116,6 @@ CMD ["--help"]
 # ------------------------------------------------------------------------------
 FROM scratch AS artifacts
 COPY --from=uki-builder /opt/tachyk/rootfs /
+
+# Export-only stage; use non-root if this stage is run as a container.
+USER 65532:65532

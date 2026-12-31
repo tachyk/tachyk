@@ -49,7 +49,7 @@ make -j"$(nproc)" bzImage   # or Image on aarch64
 
 ```bash
 # Build the reproducible builder image (compiles static tachyk + static /init + composefs rootfs)
-docker build -f appliance/Dockerfile -t tachyk-os-builder:local .
+docker build -f appliance/Dockerfile --target uki-builder -t tachyk-os-builder:local .
 
 # Assemble and optionally sign the UKI using your compiled kernel image
 mkdir -p appliance/out
