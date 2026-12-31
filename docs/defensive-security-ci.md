@@ -67,6 +67,10 @@ cargo xtask scan-report kubescape kubescape-nsa.json
 
 [`.github/workflows/upstream-cve-check.yml`](../.github/workflows/upstream-cve-check.yml) runs `cargo xtask upstream-cve-check --offline` on pull requests that change the coverage files, `xtask/`, crate tests, the Helm compatibility matrix, or that workflow, and on pushes to `main` that change the coverage files, `xtask/`, the Helm compatibility matrix, or that workflow. The offline job also runs daily at 04:15 UTC. The online check runs daily, on manual dispatch, and on the same pushes to `main`, followed by a verified Trivy configuration scan. Pull requests run that Trivy scan in a separate job.
 
+Each job in this workflow loads the Cargo home isolation action, and the Trivy jobs load the Cosign installation action, with `uses: $/.github/actions/<name>`. All three jobs then install the exact Rust version from `rust-toolchain.toml` with the minimal profile, using the same rustup setup as CodeQL.
+
+The [Scorecard workflow](../.github/workflows/scorecard.yml) serializes runs for the same ref and does not cancel an active run, so its SARIF upload can finish.
+
 ```sh
 cargo xtask upstream-cve-check --offline
 cargo xtask upstream-cve-check
