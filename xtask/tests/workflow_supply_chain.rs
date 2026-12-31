@@ -138,6 +138,7 @@ fn release_publishing_installs_only_the_pinned_project_toolchain() {
             temp.executable(
                 "rustup",
                 r#"#!/bin/sh
+if [ "$1" = --version ]; then exit 0; fi
 echo "$*" >> "$TEST_ROOT/calls"
 if [ "$FAIL_INSTALL" = 1 ]; then exit 42; fi
 "#,
@@ -170,6 +171,9 @@ if [ "$FAIL_INSTALL" = 1 ]; then exit 42; fi
                 .env("TEST_ROOT", &temp.0)
                 .env("FAIL_INSTALL", if fail { "1" } else { "0" })
                 .env("GITHUB_ENV", temp.0.join("env"))
+                .env("GITHUB_PATH", temp.0.join("path"))
+                .env("GITHUB_WORKSPACE", &temp.0)
+                .env("RUNNER_TEMP", &temp.0)
                 .env_remove("RUSTUP_TOOLCHAIN")
                 .output()
                 .unwrap();
@@ -188,6 +192,10 @@ if [ "$FAIL_INSTALL" = 1 ]; then exit 42; fi
                     format!("toolchain install {t} --profile minimal --no-self-update\n")
                 );
                 assert!(env.lines().any(|l| l == format!("RUSTUP_TOOLCHAIN={t}")));
+                assert_eq!(
+                    fs::read_to_string(temp.0.join("path")).unwrap().trim(),
+                    temp.0.join("bin").to_str().unwrap()
+                );
                 assert_eq!(
                     fs::read_to_string(temp.0.join("selected")).unwrap(),
                     format!("{t}\n{t}\n")

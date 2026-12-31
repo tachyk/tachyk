@@ -299,8 +299,70 @@ jobs:
             echo "::error::Expected an exact stable Rust version in rust-toolchain.toml"
             exit 1
           fi
-          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          # Use rustup from PATH, which includes job-private proxies when present,
+          # or the runner's existing Cargo home when that is not on PATH.
+          rustup_bin=""
+          candidate="$(command -v rustup || true)"
+          if [ -n "$candidate" ] && RUSTUP_AUTO_INSTALL=0 "$candidate" --version >/dev/null 2>&1; then
+            rustup_bin="$candidate"
+          fi
+          if [ -z "$rustup_bin" ]; then
+            candidate="$HOME/.cargo/bin/rustup"
+            if [ -n "${CARGO_HOME:-}" ]; then
+              candidate="$CARGO_HOME/bin/rustup"
+            fi
+            if [ -x "$candidate" ] && RUSTUP_AUTO_INSTALL=0 "$candidate" --version >/dev/null 2>&1; then
+              rustup_bin="$candidate"
+            fi
+          fi
+
+          if [ -z "$rustup_bin" ]; then
+            rustup_version=1.29.4
+            case "$RUNNER_OS-$RUNNER_ARCH" in
+              Linux-X64)
+                target=x86_64-unknown-linux-gnu
+                sha256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+                ;;
+              Linux-ARM64)
+                target=aarch64-unknown-linux-gnu
+                sha256=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
+                ;;
+              *)
+                echo "::error::Unsupported runner platform: $RUNNER_OS-$RUNNER_ARCH"
+                exit 1
+                ;;
+            esac
+            test -n "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+            private="$(mktemp -d "$RUNNER_TEMP/release-rustup.XXXXXX")"
+            installer="$private/rustup"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 5 \
+              --location --silent --show-error --fail \
+              --output "$installer" \
+              "https://static.rust-lang.org/rustup/archive/$rustup_version/$target/rustup-init"
+            if ! echo "$sha256  $installer" | sha256sum -c -; then
+              rm -rf -- "$private"
+              echo "::error::The downloaded rustup binary does not match the pinned SHA-256 checksum."
+              exit 1
+            fi
+            # The verified rustup binary also serves as the proxy for the Rust
+            # commands. Keep it private to this job instead of writing to a shared home.
+            chmod 0700 "$installer"
+            for proxy in cargo rustc rustdoc rustfmt clippy-driver cargo-clippy cargo-fmt; do
+              ln -s rustup "$private/$proxy"
+            done
+            rustup_bin="$installer"
+          fi
+
+          bin_dir="$(dirname "$rustup_bin")"
+          export PATH="$bin_dir:$PATH"
+          if [ ! -x "$bin_dir/cargo" ] || [ ! -x "$bin_dir/rustc" ]; then
+            echo "::error::cargo and rustc proxies are missing next to $rustup_bin"
+            exit 1
+          fi
+
+          "$rustup_bin" toolchain install "$toolchain" --profile minimal --no-self-update
           export RUSTUP_TOOLCHAIN="$toolchain"
+          echo "$bin_dir" >> "$GITHUB_PATH"
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
           if [ -z "${CARGO_INCREMENTAL+set}" ]; then
             echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
@@ -380,8 +442,70 @@ jobs:
             echo "::error::Expected an exact stable Rust version in rust-toolchain.toml"
             exit 1
           fi
-          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          # Use rustup from PATH, which includes job-private proxies when present,
+          # or the runner's existing Cargo home when that is not on PATH.
+          rustup_bin=""
+          candidate="$(command -v rustup || true)"
+          if [ -n "$candidate" ] && RUSTUP_AUTO_INSTALL=0 "$candidate" --version >/dev/null 2>&1; then
+            rustup_bin="$candidate"
+          fi
+          if [ -z "$rustup_bin" ]; then
+            candidate="$HOME/.cargo/bin/rustup"
+            if [ -n "${CARGO_HOME:-}" ]; then
+              candidate="$CARGO_HOME/bin/rustup"
+            fi
+            if [ -x "$candidate" ] && RUSTUP_AUTO_INSTALL=0 "$candidate" --version >/dev/null 2>&1; then
+              rustup_bin="$candidate"
+            fi
+          fi
+
+          if [ -z "$rustup_bin" ]; then
+            rustup_version=1.29.4
+            case "$RUNNER_OS-$RUNNER_ARCH" in
+              Linux-X64)
+                target=x86_64-unknown-linux-gnu
+                sha256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+                ;;
+              Linux-ARM64)
+                target=aarch64-unknown-linux-gnu
+                sha256=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
+                ;;
+              *)
+                echo "::error::Unsupported runner platform: $RUNNER_OS-$RUNNER_ARCH"
+                exit 1
+                ;;
+            esac
+            test -n "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+            private="$(mktemp -d "$RUNNER_TEMP/release-rustup.XXXXXX")"
+            installer="$private/rustup"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 5 \
+              --location --silent --show-error --fail \
+              --output "$installer" \
+              "https://static.rust-lang.org/rustup/archive/$rustup_version/$target/rustup-init"
+            if ! echo "$sha256  $installer" | sha256sum -c -; then
+              rm -rf -- "$private"
+              echo "::error::The downloaded rustup binary does not match the pinned SHA-256 checksum."
+              exit 1
+            fi
+            # The verified rustup binary also serves as the proxy for the Rust
+            # commands. Keep it private to this job instead of writing to a shared home.
+            chmod 0700 "$installer"
+            for proxy in cargo rustc rustdoc rustfmt clippy-driver cargo-clippy cargo-fmt; do
+              ln -s rustup "$private/$proxy"
+            done
+            rustup_bin="$installer"
+          fi
+
+          bin_dir="$(dirname "$rustup_bin")"
+          export PATH="$bin_dir:$PATH"
+          if [ ! -x "$bin_dir/cargo" ] || [ ! -x "$bin_dir/rustc" ]; then
+            echo "::error::cargo and rustc proxies are missing next to $rustup_bin"
+            exit 1
+          fi
+
+          "$rustup_bin" toolchain install "$toolchain" --profile minimal --no-self-update
           export RUSTUP_TOOLCHAIN="$toolchain"
+          echo "$bin_dir" >> "$GITHUB_PATH"
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
           if [ -z "${CARGO_INCREMENTAL+set}" ]; then
             echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"

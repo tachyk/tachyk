@@ -29,7 +29,7 @@ Notes:
 
 Every checkout in [release.yml](../.github/workflows/release.yml) sets `persist-credentials: false`. Release publishing uses the step-scoped `GH_TOKEN` and does not push with the checkout credentials.
 
-The publish-macos and publish-packages jobs read the exact Rust version from [`rust-toolchain.toml`](../rust-toolchain.toml), install that version with `rustup`, and select it with `RUSTUP_TOOLCHAIN` for subsequent steps without changing the runner's default toolchain. A missing or unpinned version, or a failed installation, stops the job.
+The publish-macos and publish-packages jobs read the exact Rust version from [`rust-toolchain.toml`](../rust-toolchain.toml), install that version with `rustup`, and select it with `RUSTUP_TOOLCHAIN` for subsequent steps without changing the runner's default toolchain. Like the CodeQL workflow, these jobs use rustup from `PATH` or the runner's Cargo home, and otherwise download rustup 1.29.4 over HTTPS and verify its pinned SHA-256 checksum before using private proxies. A missing or unpinned version, or a failed installation, stops the job.
 
 The publishing jobs reference the repository's Cosign and GitHub CLI installation actions with `uses: $/.github/actions/<name>`. GitHub loads these actions from the exact commit of the running workflow, independently of the state of the workspace. This syntax requires GitHub Actions runner 2.336.0 or newer. Because actionlint 1.7.12 does not yet parse this syntax, [scripts/actionlint-workflows.py](../scripts/actionlint-workflows.py) verifies that each referenced action exists and passes an equivalent local reference to actionlint, preserving its checks of action inputs. Other workflows are passed to actionlint unchanged.
 
