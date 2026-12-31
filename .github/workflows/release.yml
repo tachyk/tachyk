@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   build-linux:
+    environment: release
     strategy:
       matrix:
         include:
@@ -49,13 +50,20 @@ jobs:
           echo "$tools/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
           echo "$tools/czb/bin" >> "$GITHUB_PATH"
           zig version
-      - run: cargo zigbuild --release --locked --target ${{ matrix.target }}.2.36 -p tachyk-cli
+      - name: deterministic release build
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export CARGO_INCREMENTAL=0
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+          cargo zigbuild --release --locked --target ${{ matrix.target }}.2.36 -p tachyk-cli
       - name: package
         run: |
           name=tachyk-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}
           mkdir "$name"
           cp target/${{ matrix.target }}/release/tachyk LICENSE NOTICE README.md "$name"/
-          tar -czf "$name.tar.gz" "$name"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - "$name" | gzip -n > "$name.tar.gz"
       - name: install packaging tools
         run: |
           cargo install cargo-deb --version 3.8.0 --locked
@@ -85,6 +93,7 @@ jobs:
             *.sigstore.json
 
   publish:
+    environment: release
     needs: [build-linux]
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     permissions:
@@ -154,6 +163,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/breaking-changes.md" --generate-notes ./*.tar.gz ./*.deb ./*.rpm ./SHA256SUMS ./*.spdx.json ./*.cdx.json ./*.intoto.jsonl ./*.sigstore.json
 
   build-macos:
+    environment: release
     runs-on: macos-latest
     env:
       HAS_APPLE_CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' }}
@@ -239,6 +249,7 @@ jobs:
             *.sigstore.json
 
   publish-macos:
+    environment: release
     needs: [publish, build-macos]
     if: needs.publish.result == 'success' && needs.build-macos.result == 'success'
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
@@ -298,6 +309,7 @@ jobs:
     needs: [publish, publish-macos]
     if: always() && needs.publish.result == 'success'
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    environment: release
     permissions:
       contents: write
       id-token: write

@@ -4,6 +4,8 @@ In builds from the current source, `--k8s-http` requires mutual TLS (`--tls-cert
 
 The workflow [`.github/workflows/defensive-security.yml`](../.github/workflows/defensive-security.yml) runs a defensive security suite on every pull request and every push to `main` that changes product files: `crates/`, `xtask/`, `fuzz/`, `.clusterfuzzlite/`, `appliance/`, `templates/`, `scripts/`, `Cargo.toml`, `Cargo.lock`, `deny.toml`, `Dockerfile`, `.dockerignore`, `install.sh`, the `ci`, `cflite`, and `defensive-security` workflows, and the hash-locked Schemathesis requirements file `.github/workflows/schemathesis-requirements.txt`. Documentation-only changes do not trigger it. A daily schedule (02:23 UTC) reruns the suite so newly published RustSec advisories are caught without a code change.
 
+The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](../SECURITY.md#cicd-runner-isolation).
+
 The suite is defensive only: dependency auditing, bounded fuzzing, API contract and authentication checks, hardening regression tests, and Kubernetes posture scans. Every job fails closed when a tool cannot run, a report is missing, or a check finds a regression.
 
 | Job | What it checks | Fails when |

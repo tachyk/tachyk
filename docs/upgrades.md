@@ -4,7 +4,7 @@
 
 ## Breaking security defaults
 
-Before upgrading to a build newer than v0.5.0, check workloads against the new defaults: Pod Security Admission `restricted`, `hostUsers: false` where supported, and audit logging enabled. Migration options are listed in [Secure Product Defaults](security/secure-defaults.md#breaking-changes-when-upgrading).
+Before upgrading to v0.6.0 or a newer development build from main, check workloads against the new defaults: Pod Security Admission `restricted`, `hostUsers: false` where supported, and audit logging enabled. Migration options are listed in [Secure Product Defaults](security/secure-defaults.md#breaking-changes-when-upgrading).
 
 ## Recorded live upgrade
 
