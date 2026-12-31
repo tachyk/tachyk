@@ -483,7 +483,7 @@ async fn pull_image_from_endpoint(
             .strip_prefix("sha256:")
             .unwrap_or(&layer.digest);
         if verified_image {
-            crate::image_signature::signature_tag(&layer.digest)
+            crate::image_signature::validate_sha256_digest(&layer.digest)
                 .map_err(|e| ImageError::SignaturePolicy(image_name(&parsed), e))?;
         }
         let blob_path = blobs_dir.join(hex);
@@ -608,7 +608,7 @@ async fn enforce_image_signature(
     token: &mut Option<String>,
 ) -> Result<(), ImageError> {
     let policy = crate::image_signature::ImageSignaturePolicy::load()
-        .map_err(|e| ImageError::SignaturePolicy(parsed.repository.clone(), e))?;
+        .map_err(|e| ImageError::SignaturePolicy(image_name(parsed), e))?;
     let Some(rule) = policy.requirement(&parsed.registry, &parsed.repository) else {
         return Ok(());
     };
@@ -617,95 +617,145 @@ async fn enforce_image_signature(
     }
     let Some(digest) = manifest_digest else {
         return Err(ImageError::SignaturePolicy(
-            parsed.repository.clone(),
+            image_name(parsed),
             "image manifest digest is missing".to_string(),
         ));
     };
-    let tag = crate::image_signature::signature_tag(digest)
-        .map_err(|e| ImageError::SignaturePolicy(parsed.repository.clone(), e))?;
+    let ref_tag = crate::image_signature::referrers_tag(digest)
+        .map_err(|e| ImageError::SignaturePolicy(image_name(parsed), e))?;
     let scheme =
         if parsed.registry.starts_with("localhost") || parsed.registry.starts_with("127.0.0.1") {
             "http"
         } else {
             "https"
         };
-    let sig_url = if let Some(mirror) = mirror_url {
-        format!(
-            "{}/v2/{}/manifests/{}?ns={}",
-            mirror.trim_end_matches('/'),
-            parsed.repository,
-            tag,
-            parsed.registry
-        )
-    } else {
-        format!(
-            "{scheme}://{}/v2/{}/manifests/{tag}",
-            parsed.registry, parsed.repository
-        )
-    };
-    let accept = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
-    let resp = get_with_auth(client, &sig_url, Some(accept), token)
-        .await
-        .map_err(|e| {
-            ImageError::SignaturePolicy(
-                parsed.repository.clone(),
-                format!("required Cosign signature is missing or unavailable: {e}"),
-            )
-        })?;
-    let sig_bytes = resp.bytes().await?;
-    let materials = crate::image_signature::signature_material(&sig_bytes)
-        .map_err(|e| ImageError::SignaturePolicy(parsed.repository.clone(), e))?;
-    let mut last_error = "no usable Cosign signature".to_string();
-    for material in materials {
-        let blob_url = if let Some(mirror) = mirror_url {
+    let build_manifest_url = |reference: &str| -> String {
+        if let Some(mirror) = mirror_url {
             format!(
-                "{}/v2/{}/blobs/{}?ns={}",
+                "{}/v2/{}/manifests/{}?ns={}",
                 mirror.trim_end_matches('/'),
                 parsed.repository,
-                material.payload_digest,
+                reference,
                 parsed.registry
             )
         } else {
             format!(
-                "{scheme}://{}/v2/{}/blobs/{}",
-                parsed.registry, parsed.repository, material.payload_digest
+                "{scheme}://{}/v2/{}/manifests/{reference}",
+                parsed.registry, parsed.repository
             )
+        }
+    };
+    let build_blob_url = |blob_digest: &str| -> String {
+        if let Some(mirror) = mirror_url {
+            format!(
+                "{}/v2/{}/blobs/{}?ns={}",
+                mirror.trim_end_matches('/'),
+                parsed.repository,
+                blob_digest,
+                parsed.registry
+            )
+        } else {
+            format!(
+                "{scheme}://{}/v2/{}/blobs/{blob_digest}",
+                parsed.registry, parsed.repository
+            )
+        }
+    };
+    let referrers_api_url = if let Some(mirror) = mirror_url {
+        format!(
+            "{}/v2/{}/referrers/{}?ns={}",
+            mirror.trim_end_matches('/'),
+            parsed.repository,
+            digest,
+            parsed.registry
+        )
+    } else {
+        format!(
+            "{scheme}://{}/v2/{}/referrers/{digest}",
+            parsed.registry, parsed.repository
+        )
+    };
+    let accept_index = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json";
+    let accept_manifest = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+
+    // Try OCI 1.1 Referrers API first; fall back to the OCI 1.1 Referrers tag schema (sha256-<hex>),
+    // which GHCR uses for Cosign v3 Sigstore v0.3 bundles.
+    let index_resp =
+        match get_with_auth(client, &referrers_api_url, Some(accept_index), token).await {
+            Ok(resp) => resp,
+            Err(_) => {
+                let ref_tag_url = build_manifest_url(&ref_tag);
+                get_with_auth(client, &ref_tag_url, Some(accept_index), token)
+                .await
+                .map_err(|e| {
+                    ImageError::SignaturePolicy(
+                        image_name(parsed),
+                        format!(
+                            "required Cosign OCI referrer signature is missing or unavailable: {e}"
+                        ),
+                    )
+                })?
+            }
         };
-        let blob = match get_with_auth(client, &blob_url, None, token).await {
+    let index_bytes = index_resp.bytes().await?;
+    let referrers = crate::image_signature::select_signature_referrers(&index_bytes)
+        .map_err(|e| ImageError::SignaturePolicy(image_name(parsed), e))?;
+
+    let mut last_error = "no valid Cosign Sigstore bundle signature found".to_string();
+    for referrer in referrers {
+        let ref_url = build_manifest_url(&referrer.digest);
+        let ref_resp = match get_with_auth(client, &ref_url, Some(accept_manifest), token).await {
             Ok(resp) => resp,
             Err(e) => {
-                last_error = format!("signature payload download failed: {e}");
+                last_error = format!("referrer manifest download failed: {e}");
                 continue;
             }
         };
-        let payload = blob.bytes().await?;
-        if crate::image_signature::manifest_digest(&payload) != material.payload_digest {
-            last_error = "signature payload digest mismatch".to_string();
+        let ref_bytes = ref_resp.bytes().await?;
+        if crate::image_signature::manifest_digest(&ref_bytes) != referrer.digest {
+            last_error = "OCI referrer manifest digest mismatch".to_string();
             continue;
         }
-        if let Err(e) = crate::image_signature::verify_payload_digest(&payload, digest) {
-            last_error = e;
-            continue;
-        }
-        let dir = tempfile::Builder::new()
-            .prefix("tachyk-image-sig-")
-            .tempdir()?;
-        let payload_path = dir.path().join("payload.json");
-        fs::write(&payload_path, &payload)?;
-        let verified = crate::image_signature::verify_bundle_for_payload(
-            &payload_path,
-            &material.bundle_json,
-            &rule.identity_regexp,
-        );
-        match verified {
-            Ok(()) => return Ok(()),
-            Err(e) => last_error = e,
+        let layer_digests =
+            match crate::image_signature::extract_bundle_layer_digests(&ref_bytes, digest) {
+                Ok(d) => d,
+                Err(e) => {
+                    last_error = e;
+                    continue;
+                }
+            };
+        for layer_digest in layer_digests {
+            let blob_url = build_blob_url(&layer_digest);
+            let blob_resp = match get_with_auth(client, &blob_url, None, token).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    last_error = format!("Sigstore bundle blob download failed: {e}");
+                    continue;
+                }
+            };
+            let blob_bytes = blob_resp.bytes().await?;
+            if crate::image_signature::manifest_digest(&blob_bytes) != layer_digest {
+                last_error = "Sigstore bundle blob digest mismatch".to_string();
+                continue;
+            }
+            let bundle_json = match std::str::from_utf8(&blob_bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_error = format!("Sigstore bundle blob is not UTF-8: {e}");
+                    continue;
+                }
+            };
+            match crate::image_signature::verify_cosign_dsse_bundle(
+                bundle_json,
+                digest,
+                &rule.identity_regexp,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_error = e,
+            }
         }
     }
-    Err(ImageError::SignaturePolicy(
-        format!("{}/{}", parsed.registry, parsed.repository),
-        last_error,
-    ))
+    Err(ImageError::SignaturePolicy(image_name(parsed), last_error))
 }
 
 /// Atomically finalizes a staged rootfs directory into `rootfs_dir`, tolerating
@@ -1461,5 +1511,117 @@ mod fast_copy_tests {
         assert_eq!(file_manifest_digest(&path).unwrap(), expected);
         fs::write(&path, b"modified layer").unwrap();
         assert_ne!(file_manifest_digest(&path).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn enforce_image_signature_verifies_real_referrers_tag_fallback_and_rejects_unsigned() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const REAL_DIGEST: &str =
+            "sha256:be47cf91bf281ea7cedd71b195fafbf3abcadf3e02b7cb9eb13c6aaae5335fa0";
+        const REF_INDEX: &[u8] = include_bytes!("../testdata/cosign-v3-real/referrers-index.json");
+        const REF_MANIFEST: &[u8] =
+            include_bytes!("../testdata/cosign-v3-real/referrer-manifest.json");
+        const BUNDLE_BLOB: &[u8] =
+            include_bytes!("../testdata/cosign-v3-real/sigstore-bundle.json");
+
+        let ref_manifest_digest = crate::image_signature::manifest_digest(REF_MANIFEST);
+        let bundle_blob_digest = crate::image_signature::manifest_digest(BUNDLE_BLOB);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let ref_tag_path = format!(
+                "/v2/tachyk/tachyk/manifests/sha256-{}",
+                &REAL_DIGEST["sha256:".len()..]
+            );
+            let ref_manifest_path = format!("/v2/tachyk/tachyk/manifests/{ref_manifest_digest}");
+            let bundle_blob_path = format!("/v2/tachyk/tachyk/blobs/{bundle_blob_digest}");
+            for _ in 0..10 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("");
+                let (status, ctype, body): (&str, &str, &[u8]) = if path == ref_tag_path {
+                    (
+                        "200 OK",
+                        "application/vnd.oci.image.index.v1+json",
+                        REF_INDEX,
+                    )
+                } else if path == ref_manifest_path {
+                    (
+                        "200 OK",
+                        "application/vnd.oci.image.manifest.v1+json",
+                        REF_MANIFEST,
+                    )
+                } else if path == bundle_blob_path {
+                    (
+                        "200 OK",
+                        "application/vnd.dev.sigstore.bundle.v0.3+json",
+                        BUNDLE_BLOB,
+                    )
+                } else {
+                    ("404 Not Found", "application/json", b"{}")
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}
+Content-Type: {ctype}
+Content-Length: {}
+Connection: close
+
+",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let parsed = ImageRef::parse("ghcr.io/tachyk/tachyk:main").unwrap();
+        let mirror = format!("http://{addr}");
+        let mut token = None;
+
+        // 1. Valid real published Cosign v3 signature (Referrers API returns 404 -> falls back to sha256-<hex> tag)
+        enforce_image_signature(
+            &client,
+            &parsed,
+            Some(&mirror),
+            Some(REAL_DIGEST),
+            &mut token,
+        )
+        .await
+        .expect("real published Cosign v3 referrer bundle must verify via mirror");
+
+        // 2. Missing signature for an unsigned digest fails closed
+        let unsigned_digest =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let err = enforce_image_signature(
+            &client,
+            &parsed,
+            Some(&mirror),
+            Some(unsigned_digest),
+            &mut token,
+        )
+        .await
+        .expect_err("unsigned ghcr.io/tachyk image must be refused");
+        assert!(
+            err.to_string().contains("signature"),
+            "unexpected error: {err}"
+        );
+
+        server.abort();
     }
 }

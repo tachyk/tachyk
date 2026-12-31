@@ -164,6 +164,18 @@ pub struct BundleVerificationSummary {
     pub inclusion_proof_verified: bool,
 }
 
+/// Summary returned by verify_sigstore_dsse_bundle for a Sigstore v0.3 DSSE bundle.
+#[derive(Debug, Clone)]
+pub struct DsseVerificationSummary {
+    pub payload_type: String,
+    pub payload_bytes: Vec<u8>,
+    pub identity: String,
+    pub issuer: String,
+    pub log_index: u64,
+    pub integrated_time: i64,
+    pub inclusion_proof_verified: bool,
+}
+
 /// Summary of a verified SLSA v1 provenance statement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvenanceVerificationSummary {
@@ -246,6 +258,41 @@ struct SigstoreBundle {
     media_type: String,
     verification_material: VerificationMaterial,
     message_signature: Option<MessageSignature>,
+    dsse_envelope: Option<DsseEnvelope>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DsseEnvelope {
+    payload_type: String,
+    payload: String,
+    #[serde(default)]
+    signatures: Vec<DsseSignature>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DsseSignature {
+    sig: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DsseTlogBody {
+    kind: String,
+    spec: DsseTlogSpec,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DsseTlogSpec {
+    payload_hash: HashedRekordHash,
+    #[serde(default)]
+    signatures: Vec<DsseTlogSignature>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DsseTlogSignature {
+    signature: String,
+    verifier: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1063,6 +1110,307 @@ pub fn verify_sigstore_bundle(
 
     Ok(BundleVerificationSummary {
         bundle_path: bundle_path.display().to_string(),
+        identity: matched_identity,
+        issuer: actual_issuer,
+        log_index,
+        integrated_time,
+        inclusion_proof_verified,
+    })
+}
+
+fn dsse_pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
+    let prefix = format!(
+        "DSSEv1 {} {} {} ",
+        payload_type.len(),
+        payload_type,
+        payload.len()
+    );
+    let mut out = Vec::with_capacity(prefix.len() + payload.len());
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn verify_dsse_tlog_entry(
+    entry: &TlogEntry,
+    trusted_root: &TrustedRoot,
+    payload_sha256_hex: &str,
+    sig_b64: &str,
+    leaf_cert_der: &[u8],
+) -> Result<(u64, i64, bool), SupplyChainError> {
+    let tlog = trusted_root
+        .tlogs
+        .iter()
+        .find(|t| t.log_id.key_id == entry.log_id.key_id)
+        .ok_or_else(|| {
+            SupplyChainError::TransparencyLog(format!(
+                "untrusted Rekor logId {:?}",
+                entry.log_id.key_id
+            ))
+        })?;
+    let log_index: u64 = entry.log_index.parse().map_err(|_| {
+        SupplyChainError::TransparencyLog(format!("invalid logIndex {:?}", entry.log_index))
+    })?;
+    let integrated_time: i64 = entry.integrated_time.parse().map_err(|_| {
+        SupplyChainError::TransparencyLog(format!(
+            "invalid integratedTime {:?}",
+            entry.integrated_time
+        ))
+    })?;
+    let promise = entry.inclusion_promise.as_ref().ok_or_else(|| {
+        SupplyChainError::TransparencyLog(
+            "Rekor entry is missing inclusionPromise.signedEntryTimestamp".to_string(),
+        )
+    })?;
+    let log_id_bytes = B64
+        .decode(&entry.log_id.key_id)
+        .map_err(|e| SupplyChainError::Base64 {
+            context: "tlogEntry.logId.keyId".to_string(),
+            source: e,
+        })?;
+    let log_id_hex = to_lower_hex(&log_id_bytes);
+    let canonical_payload = format!(
+        r#"{{"body":{},"integratedTime":{},"logID":{},"logIndex":{}}}"#,
+        serde_json::to_string(&entry.canonicalized_body).unwrap_or_default(),
+        integrated_time,
+        serde_json::to_string(&log_id_hex).unwrap_or_default(),
+        log_index,
+    );
+    let set_sig =
+        B64.decode(&promise.signed_entry_timestamp)
+            .map_err(|e| SupplyChainError::Base64 {
+                context: "inclusionPromise.signedEntryTimestamp".to_string(),
+                source: e,
+            })?;
+    let tlog_spki_der =
+        B64.decode(&tlog.public_key.raw_bytes)
+            .map_err(|e| SupplyChainError::Base64 {
+                context: "trusted_root tlog publicKey".to_string(),
+                source: e,
+            })?;
+    let (_, spki) = SubjectPublicKeyInfo::from_der(&tlog_spki_der).map_err(|e| {
+        SupplyChainError::TransparencyLog(format!("invalid Rekor public key SPKI: {e}"))
+    })?;
+    let alg: &'static dyn signature::VerificationAlgorithm =
+        match tlog.public_key.key_details.as_str() {
+            "PKIX_ECDSA_P256_SHA_256" => &signature::ECDSA_P256_SHA256_ASN1,
+            "PKIX_ED25519" => &signature::ED25519,
+            other => {
+                return Err(SupplyChainError::TransparencyLog(format!(
+                    "unsupported Rekor key details {other:?}"
+                )));
+            }
+        };
+    let tlog_pk = UnparsedPublicKey::new(alg, spki.subject_public_key.as_ref());
+    tlog_pk
+        .verify(canonical_payload.as_bytes(), &set_sig)
+        .map_err(|_| {
+            SupplyChainError::TransparencyLog("Rekor SET signature verification failed".to_string())
+        })?;
+    let body_bytes =
+        B64.decode(&entry.canonicalized_body)
+            .map_err(|e| SupplyChainError::Base64 {
+                context: "tlogEntry.canonicalizedBody".to_string(),
+                source: e,
+            })?;
+    let dsse_entry: DsseTlogBody =
+        serde_json::from_slice(&body_bytes).map_err(|e| SupplyChainError::Json {
+            context: "Rekor DSSE canonicalizedBody".to_string(),
+            source: e,
+        })?;
+    if dsse_entry.kind != "dsse" {
+        return Err(SupplyChainError::TransparencyLog(format!(
+            "unsupported Rekor entry kind {:?} (expected dsse)",
+            dsse_entry.kind
+        )));
+    }
+    if !dsse_entry
+        .spec
+        .payload_hash
+        .algorithm
+        .eq_ignore_ascii_case("sha256")
+    {
+        return Err(SupplyChainError::TransparencyLog(format!(
+            "unsupported Rekor DSSE hash algorithm {:?}",
+            dsse_entry.spec.payload_hash.algorithm
+        )));
+    }
+    if dsse_entry.spec.payload_hash.value.to_ascii_lowercase() != payload_sha256_hex {
+        return Err(SupplyChainError::TransparencyLog(format!(
+            "Rekor DSSE payload hash {} does not match bundle payload SHA-256 {}",
+            dsse_entry.spec.payload_hash.value, payload_sha256_hex
+        )));
+    }
+    let mut matched_sig = false;
+    for s in &dsse_entry.spec.signatures {
+        if s.signature != sig_b64 {
+            continue;
+        }
+        let cert_pem_bytes = B64
+            .decode(&s.verifier)
+            .map_err(|e| SupplyChainError::Base64 {
+                context: "Rekor DSSE signature verifier".to_string(),
+                source: e,
+            })?;
+        let cert_pem = std::str::from_utf8(&cert_pem_bytes).map_err(|_| {
+            SupplyChainError::TransparencyLog(
+                "Rekor DSSE verifier is not valid UTF-8 PEM".to_string(),
+            )
+        })?;
+        let cert_der = decode_pem_first_block(cert_pem)?;
+        if cert_der == leaf_cert_der {
+            matched_sig = true;
+            break;
+        }
+    }
+    if !matched_sig {
+        return Err(SupplyChainError::TransparencyLog(
+            "Rekor DSSE entry does not match bundle signature and leaf certificate".to_string(),
+        ));
+    }
+    let inclusion_proof_verified = if let Some(proof) = &entry.inclusion_proof {
+        verify_merkle_inclusion_proof(&body_bytes, proof)?;
+        true
+    } else {
+        false
+    };
+    Ok((log_index, integrated_time, inclusion_proof_verified))
+}
+
+/// Verifies a Sigstore v0.3 bundle carrying a DSSE envelope against the pinned policy.
+pub fn verify_sigstore_dsse_bundle(
+    bundle_json: &str,
+    policy: &VerifyPolicy,
+) -> Result<DsseVerificationSummary, SupplyChainError> {
+    let identity_re = Regex::new(&policy.identity_regexp).map_err(|e| {
+        SupplyChainError::InvalidIdentityRegexp {
+            pattern: policy.identity_regexp.clone(),
+            source: e,
+        }
+    })?;
+    let trusted_root = load_trusted_root(policy)?;
+    let bundle: SigstoreBundle =
+        serde_json::from_str(bundle_json).map_err(|e| SupplyChainError::Json {
+            context: "Sigstore DSSE bundle".to_string(),
+            source: e,
+        })?;
+    if !bundle
+        .media_type
+        .starts_with("application/vnd.dev.sigstore.bundle")
+    {
+        return Err(SupplyChainError::InvalidBundle(format!(
+            "unexpected mediaType {:?}",
+            bundle.media_type
+        )));
+    }
+    let envelope = bundle.dsse_envelope.as_ref().ok_or_else(|| {
+        SupplyChainError::InvalidBundle("bundle is missing dsseEnvelope".to_string())
+    })?;
+    let payload_bytes = B64
+        .decode(&envelope.payload)
+        .map_err(|e| SupplyChainError::Base64 {
+            context: "dsseEnvelope.payload".to_string(),
+            source: e,
+        })?;
+    if payload_bytes.is_empty() {
+        return Err(SupplyChainError::InvalidBundle(
+            "dsseEnvelope.payload is empty".to_string(),
+        ));
+    }
+    let first_sig = envelope.signatures.first().ok_or_else(|| {
+        SupplyChainError::InvalidBundle("dsseEnvelope contains no signatures".to_string())
+    })?;
+    let payload_digest: [u8; 32] = Sha256::digest(&payload_bytes).into();
+    let payload_sha256_hex = to_lower_hex(&payload_digest);
+    let leaf_b64 = bundle
+        .verification_material
+        .certificate
+        .as_ref()
+        .map(|c| c.raw_bytes.as_str())
+        .or_else(|| {
+            bundle
+                .verification_material
+                .x509_certificate_chain
+                .as_ref()
+                .and_then(|c| c.certificates.first())
+                .map(|c| c.raw_bytes.as_str())
+        })
+        .ok_or_else(|| {
+            SupplyChainError::InvalidBundle("bundle is missing leaf certificate".to_string())
+        })?;
+    let leaf_cert_der = B64.decode(leaf_b64).map_err(|e| SupplyChainError::Base64 {
+        context: "verificationMaterial.certificate".to_string(),
+        source: e,
+    })?;
+    let (_, leaf_cert) = parse_x509_certificate(&leaf_cert_der)
+        .map_err(|e| SupplyChainError::InvalidCertificate(e.to_string()))?;
+    verify_leaf_against_trusted_root(&leaf_cert, &trusted_root)?;
+    let uris = extract_san_uris(&leaf_cert);
+    let matched_identity = uris
+        .iter()
+        .find(|u| identity_re.is_match(u))
+        .cloned()
+        .ok_or_else(|| SupplyChainError::IdentityMismatch {
+            found: uris,
+            expected_regexp: policy.identity_regexp.clone(),
+        })?;
+    let actual_issuer =
+        extract_fulcio_oidc_issuer(&leaf_cert).ok_or_else(|| SupplyChainError::IssuerMismatch {
+            expected: policy.oidc_issuer.clone(),
+            actual: "<missing Fulcio OIDC issuer extension>".to_string(),
+        })?;
+    if actual_issuer != policy.oidc_issuer {
+        return Err(SupplyChainError::IssuerMismatch {
+            expected: policy.oidc_issuer.clone(),
+            actual: actual_issuer,
+        });
+    }
+    let entry = bundle
+        .verification_material
+        .tlog_entries
+        .first()
+        .ok_or_else(|| {
+            SupplyChainError::TransparencyLog(
+                "bundle contains no Rekor transparency log entries".to_string(),
+            )
+        })?;
+    let (log_index, integrated_time, inclusion_proof_verified) = verify_dsse_tlog_entry(
+        entry,
+        &trusted_root,
+        &payload_sha256_hex,
+        &first_sig.sig,
+        &leaf_cert_der,
+    )?;
+    let not_before = leaf_cert.validity().not_before.timestamp();
+    let not_after = leaf_cert.validity().not_after.timestamp();
+    if integrated_time < not_before || integrated_time > not_after {
+        return Err(SupplyChainError::CertificateNotValidAtSigningTime {
+            integrated_time,
+            not_before,
+            not_after,
+        });
+    }
+    let sig_bytes = B64
+        .decode(&first_sig.sig)
+        .map_err(|e| SupplyChainError::Base64 {
+            context: "dsseEnvelope.signatures[0].sig".to_string(),
+            source: e,
+        })?;
+    let alg = verification_alg_for_spki(leaf_cert.public_key()).ok_or_else(|| {
+        SupplyChainError::SignatureInvalid(
+            "unsupported leaf certificate public key algorithm".to_string(),
+        )
+    })?;
+    let leaf_pk = UnparsedPublicKey::new(alg, leaf_cert.public_key().subject_public_key.as_ref());
+    let pae = dsse_pae(&envelope.payload_type, &payload_bytes);
+    leaf_pk.verify(&pae, &sig_bytes).map_err(|_| {
+        SupplyChainError::SignatureInvalid(
+            "DSSE signature does not verify under leaf certificate".to_string(),
+        )
+    })?;
+    Ok(DsseVerificationSummary {
+        payload_type: envelope.payload_type.clone(),
+        payload_bytes,
         identity: matched_identity,
         issuer: actual_issuer,
         log_index,

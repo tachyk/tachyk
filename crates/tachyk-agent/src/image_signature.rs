@@ -1,18 +1,22 @@
 //! Node image signature policy (Decision 018 layer 2).
 //!
-//! Images under ghcr.io/tachyk/ require a Cosign signature from the tachyk
-//! container workflow before the node unpacks them. Other registries are
+//! Images under `ghcr.io/tachyk/` require a Cosign v3 Sigstore bundle v0.3
+//! signature published as an OCI 1.1 referrer by the tachyk container workflow
+//! before the node unpacks them or reuses a cached rootfs. Other registries are
 //! allowed without a signature unless a policy file requires one.
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tachyk_security::supply_chain::{VerifyPolicy, verify_sigstore_bundle};
+use tachyk_security::supply_chain::{VerifyPolicy, verify_sigstore_dsse_bundle};
 
 pub const DEFAULT_TACHYK_IMAGE_IDENTITY: &str = r"^https://github\.com/tachyk/tachyk/\.github/workflows/container\.yml@refs/(heads/main|tags/v.+)$";
+pub const SIGSTORE_BUNDLE_MEDIA_PREFIX: &str = "application/vnd.dev.sigstore.bundle";
+pub const COSIGN_SIGN_PREDICATE_TYPE: &str = "https://sigstore.dev/cosign/sign/v1";
+pub const INTOTO_STATEMENT_V1: &str = "https://in-toto.io/Statement/v1";
+pub const INTOTO_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImagePolicyRule {
@@ -111,38 +115,6 @@ impl ImageSignaturePolicy {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct SignatureManifest {
-    #[serde(default)]
-    layers: Vec<SignatureLayer>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SignatureLayer {
-    #[serde(default)]
-    digest: String,
-    #[serde(default)]
-    annotations: std::collections::BTreeMap<String, String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SimpleSigningPayload {
-    critical: SimpleSigningCritical,
-}
-
-#[derive(Debug, Deserialize)]
-struct SimpleSigningCritical {
-    image: SimpleSigningImage,
-    #[serde(rename = "type")]
-    kind: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct SimpleSigningImage {
-    #[serde(rename = "docker-manifest-digest")]
-    docker_manifest_digest: String,
-}
-
 pub fn manifest_digest(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     format!("sha256:{}", hex(&digest))
@@ -158,86 +130,189 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-pub fn signature_tag(digest: &str) -> Result<String, String> {
+/// Validates a sha256:<64-hex> digest and returns its lowercase hex portion.
+pub fn validate_sha256_digest(digest: &str) -> Result<String, String> {
     let hex = digest
         .strip_prefix("sha256:")
         .ok_or_else(|| format!("unsupported image digest {digest}"))?;
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("invalid image digest {digest}"));
     }
-    Ok(format!("sha256-{hex}.sig"))
+    Ok(hex.to_ascii_lowercase())
 }
 
-pub struct SignatureMaterial {
-    pub payload_digest: String,
-    pub bundle_json: String,
+/// Returns the OCI 1.1 Referrers fallback tag (sha256-<64-hex>) for an image digest.
+pub fn referrers_tag(digest: &str) -> Result<String, String> {
+    let hex = validate_sha256_digest(digest)?;
+    Ok(format!("sha256-{hex}"))
 }
 
-pub fn signature_material(manifest_bytes: &[u8]) -> Result<Vec<SignatureMaterial>, String> {
-    let manifest: SignatureManifest = serde_json::from_slice(manifest_bytes)
-        .map_err(|e| format!("invalid Cosign signature manifest: {e}"))?;
+#[derive(Debug, Deserialize)]
+struct ReferrersIndex {
+    #[serde(default)]
+    manifests: Vec<ReferrerDescriptor>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferrerDescriptor {
+    pub digest: String,
+    #[serde(default)]
+    pub artifact_type: String,
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
+}
+
+/// Selects OCI 1.1 referrer descriptors that carry a Cosign Sigstore bundle signature.
+pub fn select_signature_referrers(index_bytes: &[u8]) -> Result<Vec<ReferrerDescriptor>, String> {
+    let index: ReferrersIndex = serde_json::from_slice(index_bytes)
+        .map_err(|e| format!("invalid OCI referrers index: {e}"))?;
     let mut out = Vec::new();
-    for layer in manifest.layers {
-        let Some(bundle) = layer.annotations.get("dev.sigstore.cosign/bundle") else {
+    for desc in index.manifests {
+        if !desc.artifact_type.starts_with(SIGSTORE_BUNDLE_MEDIA_PREFIX) {
             continue;
-        };
-        let bundle_json = decode_bundle(bundle)?;
-        out.push(SignatureMaterial {
-            payload_digest: layer.digest,
-            bundle_json,
-        });
+        }
+        if let Some(pred) = desc.annotations.get("dev.sigstore.bundle.predicateType")
+            && pred != COSIGN_SIGN_PREDICATE_TYPE
+        {
+            continue;
+        }
+        validate_sha256_digest(&desc.digest)?;
+        out.push(desc);
     }
     if out.is_empty() {
-        return Err("Cosign signature manifest has no Sigstore bundle".to_string());
+        return Err("OCI referrers index contains no Cosign Sigstore bundle signature".to_string());
     }
     Ok(out)
 }
 
-fn decode_bundle(value: &str) -> Result<String, String> {
-    let trimmed = value.trim();
-    if trimmed.starts_with('{') {
-        return Ok(trimmed.to_string());
-    }
-    let decoded = B64
-        .decode(trimmed)
-        .map_err(|e| format!("invalid Cosign bundle annotation: {e}"))?;
-    String::from_utf8(decoded).map_err(|e| format!("Cosign bundle annotation is not UTF-8: {e}"))
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReferrerManifest {
+    subject: Option<ReferrerSubject>,
+    #[serde(default)]
+    layers: Vec<ReferrerLayer>,
 }
 
-pub fn verify_payload_digest(payload: &[u8], image_digest: &str) -> Result<(), String> {
-    let parsed: SimpleSigningPayload = serde_json::from_slice(payload)
-        .map_err(|e| format!("invalid Cosign signing payload: {e}"))?;
-    if parsed.critical.kind != "cosign container image signature" {
-        return Err("Cosign payload is not a container image signature".to_string());
-    }
-    if parsed.critical.image.docker_manifest_digest != image_digest {
-        return Err("Cosign payload digest does not match the image manifest".to_string());
-    }
-    Ok(())
+#[derive(Debug, Deserialize)]
+struct ReferrerSubject {
+    digest: String,
 }
 
-pub fn verify_bundle_for_payload(
-    payload_path: &Path,
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReferrerLayer {
+    #[serde(default)]
+    media_type: String,
+    digest: String,
+}
+
+/// Verifies that an OCI referrer manifest targets expected_subject_digest and returns the
+/// layer digests whose media type is a Sigstore bundle.
+pub fn extract_bundle_layer_digests(
+    manifest_bytes: &[u8],
+    expected_subject_digest: &str,
+) -> Result<Vec<String>, String> {
+    let manifest: ReferrerManifest = serde_json::from_slice(manifest_bytes)
+        .map_err(|e| format!("invalid OCI referrer manifest: {e}"))?;
+    let subject = manifest
+        .subject
+        .ok_or_else(|| "OCI referrer manifest is missing subject".to_string())?;
+    if !subject.digest.eq_ignore_ascii_case(expected_subject_digest) {
+        return Err(format!(
+            "OCI referrer manifest subject {} does not match image digest {}",
+            subject.digest, expected_subject_digest
+        ));
+    }
+    let mut out = Vec::new();
+    for layer in manifest.layers {
+        if layer.media_type.starts_with(SIGSTORE_BUNDLE_MEDIA_PREFIX) {
+            validate_sha256_digest(&layer.digest)?;
+            out.push(layer.digest);
+        }
+    }
+    if out.is_empty() {
+        return Err("OCI referrer manifest contains no Sigstore bundle layer".to_string());
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InTotoCosignStatement {
+    #[serde(rename = "_type")]
+    statement_type: String,
+    predicate_type: String,
+    #[serde(default)]
+    subject: Vec<InTotoSubject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InTotoSubject {
+    #[serde(default)]
+    digest: BTreeMap<String, String>,
+}
+
+/// Verifies a Sigstore v0.3 DSSE bundle against identity_regexp and confirms that the signed
+/// in-toto v1 Cosign statement binds expected_image_digest.
+pub fn verify_cosign_dsse_bundle(
     bundle_json: &str,
+    expected_image_digest: &str,
     identity_regexp: &str,
 ) -> Result<(), String> {
-    let bundle_path = payload_path.with_extension("sigstore.json");
-    fs::write(&bundle_path, bundle_json).map_err(|e| format!("write signature bundle: {e}"))?;
+    let expected_hex = validate_sha256_digest(expected_image_digest)?;
     let policy = VerifyPolicy {
         identity_regexp: identity_regexp.to_string(),
         oidc_issuer: tachyk_security::supply_chain::DEFAULT_OIDC_ISSUER.to_string(),
         trust_root_json: None,
     };
-    let result = verify_sigstore_bundle(payload_path, &bundle_path, &policy)
-        .map(|_| ())
-        .map_err(|e| format!("Cosign image signature verification failed: {e}"));
-    let _ = fs::remove_file(&bundle_path);
-    result
+    let summary = verify_sigstore_dsse_bundle(bundle_json, &policy)
+        .map_err(|e| format!("Cosign image signature verification failed: {e}"))?;
+    if summary.payload_type != INTOTO_PAYLOAD_TYPE {
+        return Err(format!(
+            "unexpected DSSE payloadType {:?} (expected {})",
+            summary.payload_type, INTOTO_PAYLOAD_TYPE
+        ));
+    }
+    let stmt: InTotoCosignStatement = serde_json::from_slice(&summary.payload_bytes)
+        .map_err(|e| format!("invalid in-toto Cosign statement: {e}"))?;
+    if stmt.statement_type != INTOTO_STATEMENT_V1 {
+        return Err(format!(
+            "unexpected in-toto statement type {:?}",
+            stmt.statement_type
+        ));
+    }
+    if stmt.predicate_type != COSIGN_SIGN_PREDICATE_TYPE {
+        return Err(format!(
+            "unexpected Cosign predicateType {:?} (expected {})",
+            stmt.predicate_type, COSIGN_SIGN_PREDICATE_TYPE
+        ));
+    }
+    let matches_digest = stmt.subject.iter().any(|s| {
+        s.digest
+            .get("sha256")
+            .is_some_and(|d| d.eq_ignore_ascii_case(&expected_hex))
+    });
+    if !matches_digest {
+        return Err(format!(
+            "Cosign statement subject digest does not match image digest {expected_image_digest}"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REAL_IMAGE_DIGEST: &str =
+        "sha256:be47cf91bf281ea7cedd71b195fafbf3abcadf3e02b7cb9eb13c6aaae5335fa0";
+    const REAL_REFERRERS_INDEX: &str =
+        include_str!("../testdata/cosign-v3-real/referrers-index.json");
+    const REAL_REFERRER_MANIFEST: &str =
+        include_str!("../testdata/cosign-v3-real/referrer-manifest.json");
+    const REAL_SIGSTORE_BUNDLE: &str =
+        include_str!("../testdata/cosign-v3-real/sigstore-bundle.json");
 
     #[test]
     fn default_policy_requires_tachyk_images_only() {
@@ -254,23 +329,12 @@ mod tests {
     }
 
     #[test]
-    fn payload_must_name_the_image_digest() {
-        let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let payload = format!(
-            r#"{{"critical":{{"identity":{{"docker-reference":"ghcr.io/tachyk/tachyk"}},"image":{{"docker-manifest-digest":"{digest}"}},"type":"cosign container image signature"}},"optional":null}}"#
-        );
-        assert!(verify_payload_digest(payload.as_bytes(), digest).is_ok());
-        let other = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        assert!(verify_payload_digest(payload.as_bytes(), other).is_err());
-    }
-
-    #[test]
-    fn signature_tag_rejects_non_sha256() {
-        assert!(signature_tag("sha256:zz").is_err());
+    fn referrers_tag_rejects_non_sha256() {
+        assert!(referrers_tag("sha256:zz").is_err());
         let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         assert_eq!(
-            signature_tag(digest).unwrap(),
-            "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sig"
+            referrers_tag(digest).unwrap(),
+            "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
     }
 
@@ -293,6 +357,82 @@ mod tests {
                 .requirement("ghcr.io", "tachyk/tachyk")
                 .unwrap()
                 .require_signature
+        );
+    }
+
+    #[test]
+    fn real_published_cosign_v3_referrer_and_bundle_verify() {
+        let refs = select_signature_referrers(REAL_REFERRERS_INDEX.as_bytes()).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(
+            refs[0].digest,
+            manifest_digest(REAL_REFERRER_MANIFEST.as_bytes())
+        );
+
+        let layers =
+            extract_bundle_layer_digests(REAL_REFERRER_MANIFEST.as_bytes(), REAL_IMAGE_DIGEST)
+                .unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0], manifest_digest(REAL_SIGSTORE_BUNDLE.as_bytes()));
+
+        verify_cosign_dsse_bundle(
+            REAL_SIGSTORE_BUNDLE,
+            REAL_IMAGE_DIGEST,
+            DEFAULT_TACHYK_IMAGE_IDENTITY,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn real_bundle_rejects_tampered_image_digest() {
+        let wrong_digest =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        assert!(
+            extract_bundle_layer_digests(REAL_REFERRER_MANIFEST.as_bytes(), wrong_digest).is_err()
+        );
+        assert!(
+            verify_cosign_dsse_bundle(
+                REAL_SIGSTORE_BUNDLE,
+                wrong_digest,
+                DEFAULT_TACHYK_IMAGE_IDENTITY,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn real_bundle_rejects_wrong_identity() {
+        let err = verify_cosign_dsse_bundle(
+            REAL_SIGSTORE_BUNDLE,
+            REAL_IMAGE_DIGEST,
+            r"^https://github\.com/other-org/other-repo/\.github/workflows/container\.yml@refs/heads/main$",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("identity mismatch"),
+            "expected identity mismatch, got: {err}"
+        );
+    }
+
+    #[test]
+    fn missing_signature_referrer_is_rejected() {
+        let empty = br#"{"schemaVersion":2,"manifests":[]}"#;
+        assert!(select_signature_referrers(empty).is_err());
+
+        let provenance_only = br#"{"schemaVersion":2,"manifests":[{"digest":"sha256:51d843ca5cbd4303338f8ff5989e10fd5903d7151bcb605fcff050b36b2c952f","artifactType":"application/vnd.dev.sigstore.bundle.v0.3+json","annotations":{"dev.sigstore.bundle.predicateType":"https://slsa.dev/cosign/other"}}]}"#;
+        assert!(select_signature_referrers(provenance_only).is_err());
+    }
+
+    #[test]
+    fn tampered_bundle_signature_is_rejected() {
+        let mut parsed: serde_json::Value = serde_json::from_str(REAL_SIGSTORE_BUNDLE).unwrap();
+        parsed["dsseEnvelope"]["signatures"][0]["sig"] = serde_json::Value::String(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        );
+        let tampered = serde_json::to_string(&parsed).unwrap();
+        assert!(
+            verify_cosign_dsse_bundle(&tampered, REAL_IMAGE_DIGEST, DEFAULT_TACHYK_IMAGE_IDENTITY,)
+                .is_err()
         );
     }
 }

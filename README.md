@@ -377,7 +377,6 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 
 ### Get started
 
-- Node image signature policy: [Image signature policy](docs/image-signature-policy.md).
 - Install tachyk and verify the download: [Installation](docs/installation.md) (Homebrew, Debian and RPM packages, Nix, and the Cosign-verified install script), or boot the [tachyk OS read-only UKI appliance](appliance/README.md).
 - Try tachyk without installing it: [Browser Playground](docs/playground.md).
 - Start a local cluster and use it in CI: [Local Development and CI](docs/local-dev.md).
@@ -408,6 +407,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Connect single sign-on and map users to roles: [OIDC and RBAC](docs/oidc-sso.md).
 - Isolate teams and tenants: [Cells](docs/cells.md) and [Multi-Tenancy](docs/multi-tenancy.md).
 - Isolate CI and release runners: [CI Runners and Isolation](docs/ci-runners.md).
+- Verify node container image signatures (breaking default for v0.6.0 for `ghcr.io/tachyk/*`): [Image signature policy](docs/image-signature-policy.md).
 - Encrypt secrets and rotate encryption keys: [Secrets Encryption at Rest](docs/secrets-encryption.md).
 - Encrypt traffic between workloads: [Pod-to-Pod mTLS and SPIFFE](docs/spiffe-mtls.md), or use [Linux Kernel TLS Offload](docs/ktls-offload.md).
 - Send audit logs to a SIEM: [SIEM Audit Log Streaming](docs/audit-streaming.md).
