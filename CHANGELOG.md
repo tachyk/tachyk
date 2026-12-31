@@ -13,6 +13,9 @@ All notable changes are documented here. Format follows
 - **Secrets encryption at rest enabled by default**: `tachyk serve` now automatically generates a local 256-bit AES-256-GCM key at `<data-dir>/secrets.key` (mode `0600`) on first start when neither `--encryption-provider-config` nor `--secrets-encryption-key-file` is supplied. Pass `--insecure-plaintext-secrets` to explicitly opt out (emits a startup warning and fails `tachyk doctor`).
 
 ### Security
+- Add `release` GitHub environment requirement to `release.yml`, expand `.github/CODEOWNERS` for security-critical paths, pin `rust-toolchain.toml`, and enable deterministic release builds (`SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `--locked`) with dual-builder SHA-256 verification (`.github/workflows/reproducible-build.yml`).
+- Run cargo vet and reproducible-build checks on Hetzner runners (ephemeral VMs for pull requests), add StepSecurity `harden-runner` (`egress-policy: block`) steps to CI that activate only on GitHub-hosted runners (all current Linux jobs run on Hetzner), and document `nftables` egress allowlists for self-hosted release runners.
+- Initialize `cargo vet` (`supply-chain/`) with Mozilla, Google, Bytecode Alliance, and Embark Studios audit imports and enforce `cargo vet --locked` in CI.
 - Add optional KMS v2 providers for Secrets envelope encryption behind feature flags in `tachyk-security`: HashiCorp Vault Transit (`kms-vault`) with AAD context binding and HTTPS/SSRF enforcement, and PKCS#11/HSM (`kms-pkcs11`) with dynamic module loading and software token test backend.
 - Add `tachyk doctor --security` (`--format text|json`, `--strict`) to audit running clusters against tachyk secure-default rules (insecure flags, cleartext listeners, `--k8s-http` TLS/auth, PSA default level, audit log, secrets encryption, Raft mTLS, Cells isolation, and key permissions) with severity ratings.
 
