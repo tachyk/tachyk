@@ -1,0 +1,360 @@
+
+Step 1: tachyk cluster and Argo CD
+
+$ tachyk --version
+tachyk 0.5.0
+$ kubectl get nodes
+NAME     STATUS   ROLES    AGE     VERSION
+node-1   Ready    <none>   6h35m   v1.38.0-tachyk
+$ kubectl -n argocd get pods
+NAME                                               READY   STATUS    RESTARTS   AGE
+argocd-application-controller-0                    1/1     Running   0          1h
+argocd-applicationset-controller-wl4m6lh9h-d8mv5   1/1     Running   0          1h
+argocd-dex-server-tf6wjkzrh-qmnkr                  1/1     Running   0          1h
+argocd-notifications-controller-pnqbqh7hf-2wrs8    1/1     Running   0          1h
+argocd-redis-c4z2tqr9g-zh29x                       1/1     Running   0          1h
+argocd-repo-server-d5ndmq5mf-7ls6n                 1/1     Running   0          1h
+argocd-server-pcww65wmz-wpppc                      1/1     Running   0          1h
+
+Step 2: platform package catalog
+
+$ /usr/local/bin/tachyk platform catalog
+Package version 1.0.0 — released 2026-12-01
+  Initial pinned tachyk platform package baseline.
+  monitoring : kube-prometheus-stack 95.0.0 (app v0.95.0)
+  logging    : loki 7.7.0 (app 3.6.20)
+  policies   : kyverno 3.9.0 (app v1.19.0)
+  backups    : velero 12.1.0 (app 1.18.0)
+  argocd     : argo-cd 10.19.0 (app v3.6.5)
+  flux       : flux2 2.19.0 (app 2.9.0)
+Package version 1.1.0 (latest) — released 2026-12-30
+  Pinned to chart versions verified against tachyk in docs/helm-compatibility-matrix.json.
+  monitoring : kube-prometheus-stack 96.11.0 (app v0.96.0)
+  logging    : loki 7.8.0 (app 3.6.21)
+  policies   : kyverno 3.10.0 (app v1.20.0)
+  backups    : velero 12.2.6 (app 1.18.2)
+  argocd     : argo-cd 10.20.14 (app v3.6.7)
+  flux       : flux2 2.20.0 (app 2.10.0)
+
+Step 3: platform package 1.0.0 rendered for Argo CD
+
+$ grep -E engine|packageVersion tachyk-platform.yaml
+    engine: argocd
+    packageVersion: "1.0.0"
+    packageVersion: "1.0.0"
+$ /usr/local/bin/tachyk platform validate --config tachyk-platform.yaml
+Configuration tachyk-platform.yaml is valid (engine=argocd, targets=1).
+$ git log --oneline -1
+d47f599 Platform package 1.0.0 rendered with fixed CLI
+$ grep -n targetRevision gitops/targets/production/argocd/app-monitoring.yaml gitops/targets/production/argocd/app-logging.yaml gitops/targets/production/argocd/app-policies.yaml
+gitops/targets/production/argocd/app-monitoring.yaml:15:    targetRevision: '95.0.0'
+gitops/targets/production/argocd/app-logging.yaml:15:    targetRevision: '7.7.0'
+gitops/targets/production/argocd/app-policies.yaml:15:    targetRevision: '3.9.0'
+
+Step 4: Argo CD sync status for package 1.0.0
+
+$ apps
+NAME                         SYNC     HEALTH    REVISION
+production-dashboards        Synced   Healthy   main
+production-gateway           Synced   Healthy   main
+production-logging           Synced   Healthy   7.7.0
+production-monitoring        Synced   Healthy   95.0.0
+production-policies          Synced   Healthy   3.9.0
+production-policy-rules      Synced   Healthy   main
+tachyk-platform-production   Synced   Healthy   main
+$ kubectl get pods -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,READY:.status.containerStatuses[*].ready,STATUS:.status.phase
+NAMESPACE    NAME                                                       READY            STATUS
+argocd       argocd-application-controller-0                            true             Running
+argocd       argocd-applicationset-controller-wl4m6lh9h-d8mv5           true             Running
+argocd       argocd-dex-server-tf6wjkzrh-qmnkr                          true             Running
+argocd       argocd-notifications-controller-pnqbqh7hf-2wrs8            true             Running
+argocd       argocd-redis-c4z2tqr9g-zh29x                               true             Running
+argocd       argocd-repo-server-d5ndmq5mf-7ls6n                         true             Running
+argocd       argocd-server-pcww65wmz-wpppc                              true             Running
+kyverno      kyverno-admission-controller-jh8twr79m-pnf28               true             Running
+kyverno      kyverno-background-controller-tpv7p5nzx-sg6v5              true             Running
+kyverno      kyverno-cleanup-controller-5fz7k989x-hz644                 true             Running
+kyverno      kyverno-reports-controller-dv6nlsn26-v7zgg                 true             Running
+kyverno      production-policies-kyverno-migrate-resources-r25fw        false            Succeeded
+logging      loki-canary-69jgk                                          true             Running
+logging      production-logging-loki-0                                  true,true        Running
+logging      production-logging-loki-chunks-cache-0                     true,true        Running
+logging      production-logging-loki-gateway-hj45gvjqg-j5vr7            true             Running
+logging      production-logging-loki-results-cache-0                    true,true        Running
+monitoring   alertmanager-production-monitoring-kube-alertmanager-0     true,true        Running
+monitoring   production-monitoring-grafana-tsfz6bq8r-bwlsk              true,true,true   Running
+monitoring   production-monitoring-kube-admission-create-7jz5q          false            Succeeded
+monitoring   production-monitoring-kube-admission-patch-xnwwl           false            Succeeded
+monitoring   production-monitoring-kube-operator-zn8q9tzzr-2m4nj        true             Running
+monitoring   production-monitoring-kube-state-metrics-6cbtm56r2-wn4h2   true             Running
+monitoring   production-monitoring-prometheus-node-exporter-b9tr7       true             Running
+monitoring   prometheus-production-monitoring-kube-prometheus-0         true,true        Running
+
+Step 5: upgrade preview from 1.0.0 to 1.1.0
+
+$ /usr/local/bin/tachyk platform upgrade --config tachyk-platform.yaml --to-version 1.1.0 --dry-run
+Planned upgrade (1 target(s), 23 rendered file(s) changed):
+  production: 1.0.0 -> 1.1.0
+--- a/README.md
++++ b/README.md
+-| `production` | cluster | `1.0.0` | 95.0.0 | 7.7.0 | 3.9.0 | disabled | enabled |
++| `production` | cluster | `1.1.0` | 96.11.0 | 7.8.0 | 3.10.0 | disabled | enabled |
+--- a/argocd/root-applicationset.yaml
++++ b/argocd/root-applicationset.yaml
+-            packageVersion: '1.0.0'
++            packageVersion: '1.1.0'
+--- a/bootstrap/argocd-values.yaml
++++ b/bootstrap/argocd-values.yaml
+-# Bootstrap Argo CD on tachyk (chart argo-cd 10.19.0)
++# Bootstrap Argo CD on tachyk (chart argo-cd 10.20.14)
+-# helm upgrade --install argocd argo/argo-cd --namespace argocd --create-namespace --version 10.19.0 -f bootstrap/argocd-values.yaml
++# helm upgrade --install argocd argo/argo-cd --namespace argocd --create-namespace --version 10.20.14 -f bootstrap/argocd-values.yaml
+--- a/platform-lock.json
++++ b/platform-lock.json
+-      "packageVersion": "1.0.0"
++      "packageVersion": "1.1.0"
+-    "README.md": "ddabe9b7bf29d9375001b91199f34df8bcd974661c9e8a9a0ae2f68e6a4295c1",
++    "README.md": "e9683ee6f6d037987b302f1f431b4cf4dc5e2083063c25cad40c3e023caa79bf",
+-    "argocd/root-applicationset.yaml": "93761edf1b9963b2c330230de45edaa2768cab477a86680cbde4c8ecbfec997c",
++    "argocd/root-applicationset.yaml": "ecfea333111ebc61075235365de796505d7ad53d01e0dddb59da7536a77ca66f",
+-    "bootstrap/argocd-values.yaml": "122a7e2359216aec12403ad39c952d045b1b92597cbfb18d94edfe832213972f",
++    "bootstrap/argocd-values.yaml": "467fb05d1adcd08c23fa507e2efd104bcb02df67317e5e555a081ae2c618428b",
+-    "targets/production/argocd/app-dashboards.yaml": "874b23ed08e69428527d9902bf46b0697b38dbf210748dc310aada8a83b3dde8",
++    "targets/production/argocd/app-dashboards.yaml": "46b1a5f9a579716ca5801d4edd8b2736d1802f64d37bbf7039054de645c96ebe",
+-    "targets/production/argocd/app-gateway.yaml": "b29adeec35dd61e11a6466b879ab9a090905be860e1558db997d6ff837ccf394",
++    "targets/production/argocd/app-gateway.yaml": "ce9a2aceb5fb72cd903a87d80f7f8adfac5e4eb5c834a51e3730d32d6579f14c",
+-    "targets/production/argocd/app-logging.yaml": "75200f1d7b20c83fbc0e96bd2184bd75979171fc34d3948640c5e67360af89c5",
++    "targets/production/argocd/app-logging.yaml": "3e4f9acf033804b027c766663b9d3848a1e2752e7d341517f0d1f4a558cda780",
+-    "targets/production/argocd/app-monitoring.yaml": "6919a55b3dae165fb4ba31b9bbe4f45e5b55b4852ef23b99cafc56280a266307",
++    "targets/production/argocd/app-monitoring.yaml": "2beb66e08bf0313e7fea4073b15f1c806588fec1de7ca592db233753f68282bd",
+-    "targets/production/argocd/app-policies.yaml": "83ed1dc8d7bfe12735cafd313466d365a96464f6cbf5eaf0c105d8a22634d0a0",
++    "targets/production/argocd/app-policies.yaml": "6402474348912e35de135cd3963bc287a3feb2e9e879dbbc9a1eb7e2addc3b84",
+-    "targets/production/argocd/app-policy-rules.yaml": "31ba5b581b4ca619823ed3fc3249448d06b6756300fbcf93f6cd1a79ba6ce065",
++    "targets/production/argocd/app-policy-rules.yaml": "b9af1c7e33c6b04d65a0f0e42a9f3fffa62aaf601dd60aa88d7f9bbc3c6679c3",
+-    "targets/production/manifests/dashboards/dashboard-control-plane-api-latency.yaml": "35d858c915d84c87a8a9d25b47703ab5267a9e15bbfa6811db0d0fe1b29fd0b7",
++    "targets/production/manifests/dashboards/dashboard-control-plane-api-latency.yaml": "a51ed0eb8f9f844289919462c22264b3dc2b503802586a0eb898a260442a6a53",
+-    "targets/production/manifests/dashboards/dashboard-networking-dns-ebpf-cni.yaml": "0d00c550755b160ba8e61819d94f73ba1e3d0aaf929e956dc496af2d77a004c2",
++    "targets/production/manifests/dashboards/dashboard-networking-dns-ebpf-cni.yaml": "6e34e6d04f25f2325198c4828e631826e9b6a67a0b3a8edfd5f6aeb2743e7438",
+-    "targets/production/manifests/dashboards/dashboard-node-autoscaler.yaml": "ebe8189473290c9bcd878af4ff093d76b19726ea23269dbdda4d1a7ea9a05e69",
++    "targets/production/manifests/dashboards/dashboard-node-autoscaler.yaml": "270bd078c15accd695f94cfba0119ef0cf9404d6593e46cb132813185db9a747",
+-    "targets/production/manifests/dashboards/dashboard-node-cgroup-v2-psi.yaml": "3e12c079d5b60549561b2a636a6f99af934355fe812d166669ce8e0982a2c832",
++    "targets/production/manifests/dashboards/dashboard-node-cgroup-v2-psi.yaml": "885366d673063da947718f07fe044d705ae15b36e67481a79c77f47b04a9af30",
+-    "targets/production/manifests/dashboards/dashboard-raft-io-uring-wal.yaml": "228ee766ec4a36bee77fac19f8de87a5c062c27bb6ad710aeeff9d977229ac02",
++    "targets/production/manifests/dashboards/dashboard-raft-io-uring-wal.yaml": "7a6d36e96bb80b0cc200f65a96c10fa18430215216dd96b97aec50ad79717ec5",
+-    "targets/production/manifests/dashboards/namespace.yaml": "87eb19409bb421787aab76e79fd9ffff194f8ec1de4fb0c3544c754b321dafa3",
++    "targets/production/manifests/dashboards/namespace.yaml": "0ce5cecf3000e7c067a27b49a11f4a939b1071b8d9ab41cfff3175b5b4160f13",
+-    "targets/production/manifests/gateway/gateway.yaml": "6e0dad6f838b6f8cc724e9a2d137321a28cb975bca6e2078d88b991e058e8508",
++    "targets/production/manifests/gateway/gateway.yaml": "f425696d2c192871ffc82ab706b61716eed0f122b1841684a5124bd957d05fb2",
+-    "targets/production/manifests/gateway/gatewayclass.yaml": "ac1647e0ce27d19f9ec16dd6bfd7521b4f469436e7e8855a5f43aa949fa538e1",
++    "targets/production/manifests/gateway/gatewayclass.yaml": "498153b5ec6d7af159924a2efe8000b1739e2b3dd625e6f4beec1ead87cd6d49",
+-    "targets/production/manifests/gateway/httproute-grafana.yaml": "61304d267bcf84927ae5e482aa68ce98af5dc10aa978c4c6fa0a1b909d57a62c",
++    "targets/production/manifests/gateway/httproute-grafana.yaml": "4eb1e37b8268cb50cef63c972ea92b45a927b9a73cda0db14db6db0f55e182fa",
+-    "targets/production/manifests/gateway/httproute-tachyk-ui.yaml": "e6e548c447f54b17d9f00add08918988c2e03e0fa6ea1583f51d577314ff383e",
++    "targets/production/manifests/gateway/httproute-tachyk-ui.yaml": "f122acc9890976ff1e9724ac1e0b8babd1aab50d16ebd249ad4740ef0df8c944",
+-    "targets/production/manifests/gateway/namespace.yaml": "33db766bd7eb3a6895f3f7fba538f282c30cfa443c0dc081658b485ff34f7ee6",
++    "targets/production/manifests/gateway/namespace.yaml": "dbab37cd68f6b8e0554be60248491ed661064b696661ebc61acd017d75b061ed",
+-    "targets/production/manifests/policies/disallow-privileged.yaml": "235aa24b660ce7fafce58ada7c786637b348eb0e5dedd8426e5f0c72f93c63a9",
++    "targets/production/manifests/policies/disallow-privileged.yaml": "2dc4462d84887806862f9a6b6703ea66e2fcc438701e210f020164843c12fe25",
+-    "targets/production/manifests/policies/require-resource-limits.yaml": "8c01a2550ec651eceda9474e142a0256834de17b98d4955cea0cfd4cd4a6a0e7"
++    "targets/production/manifests/policies/require-resource-limits.yaml": "ce5d7810cc956860f56a687e19612dc76396fde87035ab499da624f706b2c7a5"
+--- a/targets/production/argocd/app-dashboards.yaml
++++ b/targets/production/argocd/app-dashboards.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/argocd/app-gateway.yaml
++++ b/targets/production/argocd/app-gateway.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/argocd/app-logging.yaml
++++ b/targets/production/argocd/app-logging.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+-    targetRevision: '7.7.0'
++    targetRevision: '7.8.0'
+--- a/targets/production/argocd/app-monitoring.yaml
++++ b/targets/production/argocd/app-monitoring.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+-    targetRevision: '95.0.0'
++    targetRevision: '96.11.0'
+--- a/targets/production/argocd/app-policies.yaml
++++ b/targets/production/argocd/app-policies.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+-    targetRevision: '3.9.0'
++    targetRevision: '3.10.0'
+--- a/targets/production/argocd/app-policy-rules.yaml
++++ b/targets/production/argocd/app-policy-rules.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/dashboards/dashboard-control-plane-api-latency.yaml
++++ b/targets/production/manifests/dashboards/dashboard-control-plane-api-latency.yaml
+-    tachyk.dev/package-version: "1.0.0"
++    tachyk.dev/package-version: "1.1.0"
+--- a/targets/production/manifests/dashboards/dashboard-networking-dns-ebpf-cni.yaml
++++ b/targets/production/manifests/dashboards/dashboard-networking-dns-ebpf-cni.yaml
+-    tachyk.dev/package-version: "1.0.0"
++    tachyk.dev/package-version: "1.1.0"
+--- a/targets/production/manifests/dashboards/dashboard-node-autoscaler.yaml
++++ b/targets/production/manifests/dashboards/dashboard-node-autoscaler.yaml
+-    tachyk.dev/package-version: "1.0.0"
++    tachyk.dev/package-version: "1.1.0"
+--- a/targets/production/manifests/dashboards/dashboard-node-cgroup-v2-psi.yaml
++++ b/targets/production/manifests/dashboards/dashboard-node-cgroup-v2-psi.yaml
+-    tachyk.dev/package-version: "1.0.0"
++    tachyk.dev/package-version: "1.1.0"
+--- a/targets/production/manifests/dashboards/dashboard-raft-io-uring-wal.yaml
++++ b/targets/production/manifests/dashboards/dashboard-raft-io-uring-wal.yaml
+-    tachyk.dev/package-version: "1.0.0"
++    tachyk.dev/package-version: "1.1.0"
+--- a/targets/production/manifests/dashboards/namespace.yaml
++++ b/targets/production/manifests/dashboards/namespace.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/gateway/gateway.yaml
++++ b/targets/production/manifests/gateway/gateway.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/gateway/gatewayclass.yaml
++++ b/targets/production/manifests/gateway/gatewayclass.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/gateway/httproute-grafana.yaml
++++ b/targets/production/manifests/gateway/httproute-grafana.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/gateway/httproute-tachyk-ui.yaml
++++ b/targets/production/manifests/gateway/httproute-tachyk-ui.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/gateway/namespace.yaml
++++ b/targets/production/manifests/gateway/namespace.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/policies/disallow-privileged.yaml
++++ b/targets/production/manifests/policies/disallow-privileged.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/policies/require-resource-limits.yaml
++++ b/targets/production/manifests/policies/require-resource-limits.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+
+Step 6: apply the upgrade and publish it to the Git repository
+
+$ /usr/local/bin/tachyk platform upgrade --config tachyk-platform.yaml --to-version 1.1.0 --output gitops
+Rendered 31 platform files to gitops (engine=argocd, written=23, unchanged=8, pruned=0).
+Upgraded (1 target(s), 23 rendered file(s) changed):
+  production: 1.0.0 -> 1.1.0
+$ git -c user.name=tachyk Contributors -c user.email=maintainers@tachyk.dev commit -qam Upgrade platform package to 1.1.0
+$ git push -q /root/platform.git main
+$ git log --oneline -3
+e691185 Upgrade platform package to 1.1.0
+d47f599 Platform package 1.0.0 rendered with fixed CLI
+7df256c Upgrade platform package to 1.1.0
+
+Step 7: Argo CD rolls out package 1.1.0
+
+$ apps
+NAME                         SYNC     HEALTH     REVISION
+production-dashboards        Synced   Healthy    main
+production-gateway           Synced   Healthy    main
+production-logging           Synced   Healthy    7.8.0
+production-monitoring        Synced   Healthy    96.11.0
+production-policies          Synced   Healthy    3.10.0
+production-policy-rules      Synced   Degraded   main
+tachyk-platform-production   Synced   Healthy    main
+$ kubectl -n kyverno get deploy -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image
+NAME                            IMAGE
+kyverno-admission-controller    reg.kyverno.io/kyverno/kyverno:v1.20.0
+kyverno-background-controller   reg.kyverno.io/kyverno/background-controller:v1.20.0
+kyverno-cleanup-controller      reg.kyverno.io/kyverno/cleanup-controller:v1.20.0
+kyverno-reports-controller      reg.kyverno.io/kyverno/reports-controller:v1.20.0
+$ kubectl -n monitoring get pods
+NAME                                                       READY   STATUS    RESTARTS   AGE
+alertmanager-production-monitoring-kube-alertmanager-0     2/2     Running   0          1m19s
+production-monitoring-grafana-sxp4dvfjl-kt6hg              3/3     Running   0          1m31s
+production-monitoring-kube-operator-d8p7h7tws-gqxjz        1/1     Running   0          1m31s
+production-monitoring-kube-state-metrics-6cbtm56r2-wn4h2   1/1     Running   0          1h2m
+production-monitoring-prometheus-node-exporter-b9tr7       1/1     Running   0          56m
+prometheus-production-monitoring-kube-prometheus-0         2/2     Running   0          1m17s
+$ kubectl -n logging get pods
+NAME                                              READY   STATUS    RESTARTS   AGE
+loki-canary-v6qtz                                 1/1     Running   0          2m21s
+production-logging-loki-0                         2/2     Running   0          1h2m
+production-logging-loki-chunks-cache-0            2/2     Running   0          24m
+production-logging-loki-gateway-hj45gvjqg-j5vr7   1/1     Running   0          1h2m
+production-logging-loki-results-cache-0           2/2     Running   0          24m
+$ grep packageVersion tachyk-platform.yaml
+    packageVersion: "1.1.0"
+    packageVersion: "1.1.0"
+
+Step 8: drift correction, scale Grafana to 3 replicas outside Git
+
+$ kubectl -n monitoring scale deployment production-monitoring-grafana --replicas=3
+deployment.apps/production-monitoring-grafana scaled
+$ kubectl -n monitoring get deployment production-monitoring-grafana
+NAME                            READY   UP-TO-DATE   AVAILABLE   AGE
+production-monitoring-grafana   1/3     3            1           5h21m
+Waiting for Argo CD self-heal
+$ kubectl -n monitoring get deployment production-monitoring-grafana
+NAME                            READY   UP-TO-DATE   AVAILABLE   AGE
+production-monitoring-grafana   1/1     1            1           5h22m
+$ apps
+NAME                         SYNC        HEALTH    REVISION
+production-dashboards        Synced      Healthy   main
+production-gateway           Synced      Healthy   main
+production-logging           Synced      Healthy   7.8.0
+production-monitoring        OutOfSync   Healthy   96.11.0
+production-policies          Synced      Healthy   3.10.0
+production-policy-rules      Synced      Healthy   main
+tachyk-platform-production   Synced      Healthy   main
+
+Demo complete
+
+
+Final status after Argo CD settled on package 1.1.0
+
+$ kubectl -n argocd get applications
+NAME                         SYNC     HEALTH
+production-dashboards        Synced   Healthy
+production-gateway           Synced   Healthy
+production-logging           Synced   Healthy
+production-monitoring        Synced   Healthy
+production-policies          Synced   Healthy
+production-policy-rules      Synced   Healthy
+tachyk-platform-production   Synced   Healthy
+$ kubectl -n monitoring get deployment production-monitoring-grafana
+NAME                            READY   UP-TO-DATE   AVAILABLE   AGE
+production-monitoring-grafana   1/1     1            1           5h23m
+$ kubectl -n kyverno get deploy
+NAME                            IMAGE                                                  READY
+kyverno-admission-controller    reg.kyverno.io/kyverno/kyverno:v1.20.0                 1
+kyverno-background-controller   reg.kyverno.io/kyverno/background-controller:v1.20.0   1
+kyverno-cleanup-controller      reg.kyverno.io/kyverno/cleanup-controller:v1.20.0      1
+kyverno-reports-controller      reg.kyverno.io/kyverno/reports-controller:v1.20.0      1
+$ kubectl get pods -A
+NAMESPACE    NAME                                                       READY            STATUS
+argocd       argocd-application-controller-0                            true             Running
+argocd       argocd-applicationset-controller-wl4m6lh9h-d8mv5           true             Running
+argocd       argocd-dex-server-tf6wjkzrh-qmnkr                          true             Running
+argocd       argocd-notifications-controller-pnqbqh7hf-2wrs8            true             Running
+argocd       argocd-redis-c4z2tqr9g-zh29x                               true             Running
+argocd       argocd-repo-server-d5ndmq5mf-7ls6n                         true             Running
+argocd       argocd-server-pcww65wmz-wpppc                              true             Running
+kyverno      kyverno-admission-controller-hfdmqbd8c-q8hll               true             Running
+kyverno      kyverno-background-controller-lxx9r8qv7-t2ndx              true             Running
+kyverno      kyverno-cleanup-controller-m97bvcqqp-l86n2                 true             Running
+kyverno      kyverno-reports-controller-t5h69zwh2-pnrhw                 true             Running
+kyverno      production-policies-kyverno-migrate-resources-f2jgp        false            Succeeded
+logging      loki-canary-v6qtz                                          true             Running
+logging      production-logging-loki-0                                  true,true        Running
+logging      production-logging-loki-chunks-cache-0                     true,true        Running
+logging      production-logging-loki-gateway-hj45gvjqg-j5vr7            true             Running
+logging      production-logging-loki-results-cache-0                    true,true        Running
+monitoring   alertmanager-production-monitoring-kube-alertmanager-0     true,true        Running
+monitoring   production-monitoring-grafana-jdr5vmjjp-bjs5w              true,true,true   Running
+monitoring   production-monitoring-kube-operator-d8p7h7tws-gqxjz        true             Running
+monitoring   production-monitoring-kube-state-metrics-6cbtm56r2-wn4h2   true             Running
+monitoring   production-monitoring-prometheus-node-exporter-b9tr7       true             Running
+monitoring   prometheus-production-monitoring-kube-prometheus-0         true,true        Running

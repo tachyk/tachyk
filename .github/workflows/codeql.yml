@@ -41,6 +41,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+        if: matrix.language == 'rust'
+
       # The CodeQL Rust extractor runs "cargo metadata" to load the workspace,
       # even with build-mode none. Ephemeral pull request VMs ship no Rust
       # toolchain, and the persistent runners do not reliably put cargo on

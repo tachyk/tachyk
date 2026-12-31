@@ -99,6 +99,22 @@ tachyk platform upgrade --config tachyk-platform.yaml --output ./platform-gitops
 tachyk platform upgrade --config tachyk-platform.yaml --output ./platform-gitops --to-version 1.1.0
 ```
 
+## Live Argo CD and Flux Recordings
+
+Two real terminal recordings from 2026-12-31 show separate single-node tachyk clusters running Argo CD v3.6.2 and Flux 2.10.2. The CLI was built from pull request commit `2bf0ee7b`, which is included in the change merged as `e60c242d`. Both recordings start on platform package 1.0.0, publish an upgrade to 1.1.0 through Git, and then scale Grafana outside Git to show drift correction.
+
+| Engine | Recording | Result |
+| --- | --- | --- |
+| Argo CD | [Video](evidence/platform-packages-gitops/argocd-platform-packages.mp4), [asciinema cast](evidence/platform-packages-gitops/argocd-platform-packages.cast), [transcript](evidence/platform-packages-gitops/argocd-platform-packages.txt) | All 7 applications were Synced and Healthy on 1.0.0 and in the final check on 1.1.0. Argo CD self-heal restored Grafana from 3 replicas to 1. |
+| Flux | [Video](evidence/platform-packages-gitops/flux-platform-packages.mp4), [asciinema cast](evidence/platform-packages-gitops/flux-platform-packages.cast), [transcript](evidence/platform-packages-gitops/flux-platform-packages.txt) | Both Kustomizations and all three HelmReleases were Ready on 1.0.0 and in the final check on 1.1.0. With drift detection enabled, Flux restored Grafana from 3 replicas to 1. |
+
+Each recording ends with a separate status capture taken after the controllers settled. The [recording notes](evidence/platform-packages-gitops/README.md) list the commands, chart versions, Git commits, and transient states seen during the Argo CD run.
+
+The test used two cluster-side additions that the platform packages do not render:
+
+- A `kube-dns` Service in `kube-system` for the cluster DNS server, which the Loki gateway resolves at startup.
+- A direct read-only ClusterRoleBinding for the Kyverno reports and background controllers, granting `get`, `list`, and `watch` on pods and workload resources. tachyk does not aggregate ClusterRoles, so without this binding the Kyverno `ValidatingPolicy` resources reported `RBACPermissionsGranted=False`.
+
 ## CI Templates
 
 `tachyk platform render` generates CI pipelines according to `spec.ci.providers` (or `--ci none|github|gitlab|all`). Standalone copies also live under [`templates/ci/`](../templates/ci/README.md):

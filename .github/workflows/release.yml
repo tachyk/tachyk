@@ -38,8 +38,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
       # cargo-zigbuild links against glibc 2.36 and cross-compiles the aarch64
       # binary on the self-hosted Linux X64 runners, which have no C cross
@@ -68,7 +71,7 @@ jobs:
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
           export CARGO_INCREMENTAL=0
-          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
           cargo zigbuild --release --locked --target "${BUILD_TARGET}.2.36" -p tachyk-cli
       - name: package
         run: |
@@ -118,7 +121,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linux-*
@@ -290,6 +297,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - name: Install pinned Rust toolchain
         shell: bash
         run: |
@@ -433,6 +442,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - name: Install pinned Rust toolchain
         shell: bash
         run: |

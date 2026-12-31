@@ -190,3 +190,5 @@ Opt-in with `tachyk net --xdp-nodeport [--xdp-iface <iface>]` (defaults to the d
 ## Host firewall
 
 `tachyk serve --host-firewall` installs an optional default-deny inbound firewall. TCP 6443 remains open; the native API on 7443, Raft, and WireGuard accept only cluster peers, and SSH and NodePorts are configurable. Before enabling it, check the ports used by the overlay and DNS setup: VXLAN (UDP 4789) and DNS requests from other hosts are dropped by this firewall. See [Host Firewall](kernel-security.md#host-firewall).
+
+The node agent configures builtin per-pod network namespaces with rtnetlink. It reconciles `tachyk-br0`, forwarding sysctls, and the node firewall rules once, and repeats that reconciliation only when the pod CIDR or MTU changes or the bridge disappears. Each pod still receives its own network namespace, veth pair, and the same forwarding, DNS, and masquerade rules.

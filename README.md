@@ -41,6 +41,8 @@ State lives in memory and is made durable by an async group-commit WAL using
 
 [Watch the live rolling upgrade](https://tachyk.dev/#rolling-upgrade) of a three-node cluster from `v0.5.0` to `main` (`6d99f963`): all 7 steps succeeded; in-cluster load generators recorded 0 failed requests out of 4,538 API requests and 0 out of 4,538 Service requests during the upgrade, and 0 out of 586 for each afterwards, when all 3 nodes reported both peers as up.
 
+Live terminal recordings from 2026-12-31 show [Argo CD and Flux deploying versioned platform packages](docs/platform-packages.md#live-argo-cd-and-flux-recordings): both engines deploy package 1.0.0, upgrade it to 1.1.0, and correct drift. See [Versioned Platform Packages](docs/platform-packages.md) for the guide.
+
 ## CLI walkthrough
 
 Real 23-second terminal recording, captured on `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL). The current release is `v0.5.1`. The recording shows:
@@ -384,7 +386,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Start a local cluster and use it in CI: [Local Development and CI](docs/local-dev.md).
 - Provision a cluster with [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk), or follow the guides for [OpenStack](docs/openstack.md) and [Cozystack](docs/cozystack.md).
 - Deploy applications with GitOps and Helm: [Argo CD, Flux, and Helm](docs/gitops.md) and the [Helm Compatibility Matrix](docs/helm-compatibility.md).
-- Generate version-pinned GitOps repositories for a fleet: [Versioned Platform Packages](docs/platform-packages.md) (`tachyk platform init|validate|catalog|render|diff|upgrade` for Argo CD and Flux).
+- Generate version-pinned GitOps repositories for a fleet: [Versioned Platform Packages](docs/platform-packages.md) and [live Argo CD and Flux recordings](docs/evidence/platform-packages-gitops/README.md) (`tachyk platform init|validate|catalog|render|diff|upgrade` for Argo CD and Flux).
 
 ### Operate
 
@@ -410,6 +412,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Connect single sign-on and map users to roles: [OIDC and RBAC](docs/oidc-sso.md).
 - Isolate teams and tenants: [Cells](docs/cells.md) and [Multi-Tenancy](docs/multi-tenancy.md).
 - Isolate CI and release runners: [CI Runners and Isolation](docs/ci-runners.md).
+- Verify node container image signatures (breaking default for v0.6.0 for `ghcr.io/tachyk/*`): [Image signature policy](docs/image-signature-policy.md).
 - Encrypt secrets and rotate encryption keys: [Secrets Encryption at Rest](docs/secrets-encryption.md).
 - Encrypt traffic between workloads: [Pod-to-Pod mTLS and SPIFFE](docs/spiffe-mtls.md), or use [Linux Kernel TLS Offload](docs/ktls-offload.md).
 - Send audit logs to a SIEM: [SIEM Audit Log Streaming](docs/audit-streaming.md).

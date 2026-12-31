@@ -10,6 +10,9 @@ All notable changes are documented here. Format follows
 
 These changes are introduced in v0.6.0.
 
+- **Node image signature policy enforced by default for `ghcr.io/tachyk/*` (Decision 018 layer 2)**: the node agent now verifies Cosign v3 Sigstore v0.3 bundles attached via OCI 1.1 Referrers (API with `sha256-<hex>` tag-schema fallback) against `.github/workflows/container.yml` (GitHub Actions OIDC, Fulcio root, Rekor SET + Merkle inclusion proof, and DSSE subject digest match) before unpacking or reusing cached `ghcr.io/tachyk/*` images. Unsigned, tampered, or wrong-identity images fail closed.
+  - **Migration**: Official `ghcr.io/tachyk/*` images published by `.github/workflows/container.yml` are signed automatically. If you pull unsigned or locally re-tagged images under `ghcr.io/tachyk/*`, override the rule via `TACHYK_IMAGE_POLICY` or `/etc/tachyk/image-policy.json` with `"require_signature": false`. See [Image signature policy](docs/image-signature-policy.md).
+
 
 - **Kubernetes HTTP shim (`--k8s-http`) requires TLS and RBAC by default**: `tachyk serve --k8s-http <addr>` now refuses to start in cleartext HTTP without TLS unless `--insecure-cleartext-http` is explicitly passed for local development. Reverse-proxy identity headers (`X-Remote-User`) are no longer trusted by default; pass `--k8s-trust-proxy-headers` together with mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) when fronting with an authenticating proxy. Startup bearer tokens are no longer printed to stdout/stderr.
   - **Migration**: Pass `--tls-cert`, `--tls-key`, and `--tls-client-ca` (or generate certs via `tachyk cert init`) when running `tachyk serve --k8s-http`. For local development/CI without TLS, explicitly add `--insecure-cleartext-http`. Terraform users on `tachyk/terraform-null-tachyk` can opt in via `k8s_trust_proxy_headers` / `insecure_cleartext_http` (both default to `false`).
@@ -45,6 +48,8 @@ These changes are introduced in v0.6.0.
 - Harden Gateway API routing (`tachyk-net`): enforce `ReferenceGrant` authorization before forwarding cross-namespace `HTTPRoute`, `TLSRoute`, and `GRPCRoute` backend references.
 
 ### Fixed
+
+- **Pod startup latency with per-pod network namespaces**: On single-node root agents, builtin per-pod network namespaces are still created for every non-hostNetwork pod, but node-global bridge, sysctl, and firewall reconciliation now runs once at first use and again only when the pod CIDR or MTU changes or the bridge disappears. Pod links, addresses, routes, and named namespaces are configured with rtnetlink instead of spawning `ip`, and the veth peer is created directly in the pod namespace. Node firewall rules are installed in one `iptables-restore --noflush` transaction. Stale veth and namespace cleanup checks whether the object exists before deleting it, so a missing object does not fail pod startup. Per-pod network isolation, bridge forwarding rules, DNS input rules, and masquerade rules are unchanged.
 
 - **Linux namespace intermediate process file descriptors**: The intermediate process created for a Linux user and PID namespace now closes inherited file descriptors other than stdio. Because that process never execs, close-on-exec did not drop them, so it could keep another process's stdin pipe open and make process exit observation unreliable.
 
