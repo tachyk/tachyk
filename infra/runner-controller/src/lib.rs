@@ -68,11 +68,8 @@ struct HcloudServer {
     server_type: HcloudServerType,
 }
 
-/// Observed project shared-core ceiling. At 119 shared cores in use, creating
-/// another cx33 (4 cores) or cx23 (2 cores) returns resource_limit_exceeded
-/// for server_shared_cores_limit. 120 is the smallest round limit consistent
-/// with that observation: one core can remain unused because no plan uses it.
-const SHARED_CORE_LIMIT: u32 = 120;
+/// Project shared-core ceiling confirmed on 2026-12-31. Previously 120.
+const SHARED_CORE_LIMIT: u32 = 240;
 const EPHEMERAL_X64_CORES: u32 = 4;
 const EPHEMERAL_LIGHT_X64_CORES: u32 = 2;
 
@@ -1733,20 +1730,21 @@ mod shared_core_tests {
     #[test]
     fn refuses_cx33_when_remaining_shared_cores_are_below_four() {
         let mut servers = Vec::new();
-        // 119 shared cores observed while creates fail.
         for _ in 0..29 {
             servers.push(typed("eph", 4, "shared"));
         }
         servers.push(typed("cloud.eu.fastnetworks.biz", 3, "shared"));
         assert_eq!(shared_cores_in_use(&servers), 119);
+        // The previous ceiling no longer blocks another VM.
+        assert!(shared_core_budget_allows(&servers, EPHEMERAL_X64_CORES));
+        for _ in 0..30 {
+            servers.push(typed("eph", 4, "shared"));
+        }
+        assert_eq!(shared_cores_in_use(&servers), 239);
         assert!(!shared_core_budget_allows(&servers, EPHEMERAL_X64_CORES));
         servers.retain(|s| s.name != "cloud.eu.fastnetworks.biz");
-        servers.push(typed("replacement", 1, "shared"));
-        // 116 + 4 = 120, exactly at the limit, still allowed.
-        assert_eq!(shared_cores_in_use(&servers), 117);
-        servers.pop();
-        servers.push(typed("replacement", 0, "shared"));
-        assert_eq!(shared_cores_in_use(&servers), 116);
+        // 236 + 4 = 240, exactly at the limit, still allowed.
+        assert_eq!(shared_cores_in_use(&servers), 236);
         assert!(shared_core_budget_allows(&servers, EPHEMERAL_X64_CORES));
     }
 
