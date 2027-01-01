@@ -75,3 +75,4 @@ Starting with v0.6.0, the restricted Pod Security default, the default `hostUser
 - If a workload must share the host user namespace, set `spec.hostUsers: true` for that pod, or start the server with `--default-user-namespaces never`.
 - Make sure the data directory has space for `audit.jsonl` and its rotated files. Use `--no-audit-log` only if audit logging must be disabled.
 - Multi-member Raft clusters now require mutual TLS by default. Before upgrading, follow the [Raft mutual TLS upgrade steps](../upgrades.md#raft-mutual-tls-when-upgrading-to-v060).
+- Secrets passed directly on the command line are rejected. Migrate `--k8s-token` to `--k8s-token-file` or `TACHYK_K8S_TOKENS`, and `--token` to `--token-file` or the corresponding environment variable. See [Secrets Never on the Command Line](#secrets-never-on-the-command-line).

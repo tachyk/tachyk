@@ -14,6 +14,8 @@ Before upgrading to v0.6.0 or a newer development build from main, check workloa
 
 The mTLS API listener also renews its serving certificate automatically when the cluster CA private key is available. See [Short-Lived Credentials and Join Tokens](security/short-lived-credentials.md).
 
+Before upgrading to v0.6.0, replace secret values on tachyk command lines: use `tachyk serve --k8s-token-file <path>` or `TACHYK_K8S_TOKENS` instead of `--k8s-token`, and `--token-file <path>` or the corresponding environment variable instead of `--token` for `tachyk join`, `tachyk tenant create`, and `tachyk autoscaler run`. Secret arguments are rejected by default. See [Secrets Never on the Command Line](security/secure-defaults.md#secrets-never-on-the-command-line).
+
 For Terraform deployments, the module passes the new security flags only to binaries that support them. The module currently defaults to v0.5.1; set `tachyk_version` to `"0.6.0"` when v0.6.0 is released. All v0.6.0 breaking changes are listed in [CHANGELOG.md](../CHANGELOG.md#060---2026-12-31).
 
 ## Raft mutual TLS when upgrading to v0.6.0
