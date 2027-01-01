@@ -342,7 +342,7 @@ tachyk --data-dir /var/lib/tachyk serve \
   --k8s-http 0.0.0.0:6443 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --scheduler \
   --rbac \
-  --k8s-token "<admin-token>=admin"
+  --k8s-token-file /etc/tachyk-k8s-tokens
 
 # 2. Point KUBECONFIG at the cluster
 export KUBECONFIG=/etc/tachyk/admin.kubeconfig

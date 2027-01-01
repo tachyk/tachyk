@@ -375,7 +375,7 @@ tachyk serve \
 ```bash
 tachyk join \
   --url 10.0.0.10:7443 \
-  --token "$TACHYK_JOIN_TOKEN" \
+  --token-file /etc/tachyk/join-token \
   --cloud-provider openstack
 ```
 

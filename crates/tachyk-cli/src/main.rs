@@ -22,6 +22,7 @@ mod redact;
 mod rollback_cli;
 mod sched_cli;
 mod sec_cli;
+mod secret_input;
 mod support_bundle;
 mod tenant_cli;
 mod upgrade;
@@ -256,9 +257,18 @@ enum Commands {
         /// Optional HTTP/1.1 + HTTP/2 Kubernetes API compatibility shim listen address (e.g. 127.0.0.1:6443).
         #[arg(long)]
         k8s_http: Option<std::net::SocketAddr>,
-        /// Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated).
+        /// Deprecated and rejected by default: static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated). Process arguments are readable by every local user; use --k8s-token-file or TACHYK_K8S_TOKENS.
         #[arg(long = "k8s-token", value_delimiter = ',')]
         k8s_tokens: Vec<String>,
+        /// File with static bearer tokens for the K8s HTTP shim, one token=subject pair per line (mode 0600 or stricter).
+        #[arg(long = "k8s-token-file", value_name = "PATH")]
+        k8s_token_file: Option<PathBuf>,
+        /// Accept the deprecated --k8s-token argument, which exposes the tokens in /proc/<pid>/cmdline (prints a warning).
+        #[arg(long)]
+        allow_insecure_token_arg: bool,
+        /// Accept a token file that is readable or writable by group or others.
+        #[arg(long)]
+        allow_insecure_token_file_permissions: bool,
         /// Trust X-Remote-User and X-Remote-Group headers from an authenticating reverse proxy (requires --tls-cert, --tls-key, and --tls-client-ca).
         #[arg(long)]
         k8s_trust_proxy_headers: bool,
@@ -825,9 +835,18 @@ enum Commands {
         /// Control-plane API endpoint for worker node join (e.g. 10.0.0.10:7443).
         #[arg(long)]
         url: Option<String>,
-        /// Optional cluster join token (recorded for authenticated worker join).
+        /// Deprecated and rejected by default: cluster join token (recorded for authenticated worker join). Process arguments are readable by every local user; use --token-file or TACHYK_JOIN_TOKEN.
         #[arg(long)]
         token: Option<String>,
+        /// File holding the cluster join token (mode 0600 or stricter).
+        #[arg(long, value_name = "PATH")]
+        token_file: Option<PathBuf>,
+        /// Accept the deprecated --token argument, which exposes the token in /proc/<pid>/cmdline (prints a warning).
+        #[arg(long)]
+        allow_insecure_token_arg: bool,
+        /// Accept a token file that is readable or writable by group or others.
+        #[arg(long)]
+        allow_insecure_token_file_permissions: bool,
         /// Worker node name (defaults to host name or worker-<ip>).
         #[arg(long)]
         node_name: Option<String>,
@@ -1404,6 +1423,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             default_user_namespaces,
             k8s_http,
             k8s_tokens,
+            k8s_token_file,
+            allow_insecure_token_arg,
+            allow_insecure_token_file_permissions,
             k8s_trust_proxy_headers,
             insecure_cleartext_http,
             oidc,
@@ -2260,6 +2282,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
+            // Resolve static tokens before any listener starts, so an insecure
+            // --k8s-token argument or an exposed token file is always rejected.
+            let k8s_tokens = secret_input::resolve_k8s_tokens(
+                &k8s_tokens,
+                k8s_token_file.as_ref(),
+                allow_insecure_token_arg,
+                allow_insecure_token_file_permissions,
+            )?;
             if let Some(k8s_addr) = k8s_http {
                 let mut rx_k8s = stop_tx.subscribe();
                 let st_k8s = Arc::clone(&store);
@@ -2470,7 +2500,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("tachyk k8s HTTP(S)/JSON shim listening on {k8s_scheme}://{k8s_bound}");
                 if has_configured_tokens {
                     println!(
-                        "Join worker node: tachyk join --url {advertised_ip}:{join_port} --token <configured-token>"
+                        "Join worker node: tachyk join --url {advertised_ip}:{join_port} --token-file <token-file>"
                     );
                 } else {
                     println!("Join worker node: tachyk join --url {advertised_ip}:{join_port}");
@@ -3106,6 +3136,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Join {
             url,
             token,
+            token_file,
+            allow_insecure_token_arg,
+            allow_insecure_token_file_permissions,
             node_name,
             node_ip,
             runtime,
@@ -3192,6 +3225,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 wg_relay,
                 wg_relay_addr,
             )?);
+            let token = secret_input::resolve_secret(&secret_input::SecretSources {
+                arg_flag: "--token",
+                file_flag: "--token-file",
+                env_var: "TACHYK_JOIN_TOKEN",
+                arg_values: token.as_slice(),
+                file: token_file.as_deref(),
+                allow_insecure_arg: allow_insecure_token_arg,
+                allow_insecure_file_permissions: allow_insecure_token_file_permissions,
+            })?;
             if let Some(target_url) = url {
                 let clean_addr = target_url
                     .trim()

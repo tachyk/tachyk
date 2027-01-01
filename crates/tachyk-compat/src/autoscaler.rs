@@ -691,10 +691,8 @@ systemctl enable --now tachyk-agent.service
     ];
 
     let effective_token = join_token.map(str::trim).filter(|t| !t.is_empty());
-    if effective_token.is_some() {
-        exec_args.push("--token".to_string());
-        exec_args.push("${TACHYK_JOIN_TOKEN}".to_string());
-    }
+    // The join token stays in the 0600 EnvironmentFile (/etc/tachyk/join.env) and is
+    // read by `tachyk join` from TACHYK_JOIN_TOKEN, so it never appears in process arguments.
     if pool.overlay_mode != "none" {
         exec_args.push("--overlay-mode".to_string());
         exec_args.push(systemd_quote(&pool.overlay_mode)?);
@@ -2259,7 +2257,8 @@ mod tests {
         assert!(ud.contains("--overlay-mode \"wireguard\""));
         assert!(ud.contains("--seccomp"));
         assert!(ud.contains("--landlock"));
-        assert!(ud.contains("--token ${TACHYK_JOIN_TOKEN}"));
+        assert!(!ud.contains("--token"));
+        assert!(ud.contains("EnvironmentFile=/etc/tachyk/join.env"));
         assert!(ud.contains("tachyk.dev/node-pool=workers-fsn1"));
     }
 

@@ -49,7 +49,7 @@ existing nodes, the pure-Rust **Node Autoscaler**
    - Writes `/etc/tachyk/join.env` (`0600`, `root:root`) when a join token is
      configured, keeping secrets out of the world-readable unit file.
    - Writes `/etc/systemd/system/tachyk-agent.service` running `tachyk join`
-     with `--url`, `--node-name`, `--runtime`, optional `--token`,
+     with `--url`, `--node-name`, `--runtime`, the join token from `TACHYK_JOIN_TOKEN` in `/etc/tachyk/join.env`,
      `--overlay-mode`, `--seccomp`, `--landlock`, and pool `--label` flags,
      with `Restart=always`.
    - Reloads `systemd` and enables/starts `tachyk-agent.service`.

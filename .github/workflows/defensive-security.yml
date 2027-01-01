@@ -155,13 +155,15 @@ jobs:
       - name: Start tachyk serve with RBAC and a static admin token
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tachyk-api"
+          (umask 077 && printf 'ci-admin-token=admin\n' >"$RUNNER_TEMP/tachyk-api/k8s-tokens")
           bash scripts/ci-start-test-server.sh "$RUNNER_TEMP/tachyk-api" \
             --insecure-cleartext-http \
             --rbac \
-            --k8s-token ci-admin-token=admin
+            --k8s-token-file "$RUNNER_TEMP/tachyk-api/k8s-tokens"
 
       - name: Unauthenticated and invalid-token requests must be rejected
-        run: cargo xtask api-auth-check --base-url "http://127.0.0.1:$TACHYK_CI_HTTP_PORT" --token ci-admin-token
+        run: cargo xtask api-auth-check --base-url "http://127.0.0.1:$TACHYK_CI_HTTP_PORT"
 
       - name: Schemathesis contract fuzzing with the admin token
         run: |
@@ -181,7 +183,7 @@ jobs:
           set -euo pipefail
           curl -fsS "http://127.0.0.1:$TACHYK_CI_HTTP_PORT/healthz"
           curl -fsS "http://127.0.0.1:$TACHYK_CI_HTTP_PORT/readyz"
-          cargo xtask api-auth-check --base-url "http://127.0.0.1:$TACHYK_CI_HTTP_PORT" --token ci-admin-token
+          cargo xtask api-auth-check --base-url "http://127.0.0.1:$TACHYK_CI_HTTP_PORT"
 
       - name: Upload reports and server log
         if: always()

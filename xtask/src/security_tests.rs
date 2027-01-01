@@ -21,6 +21,13 @@ struct CheckOutcome {
     detail: String,
 }
 
+/// Writes a static token file readable only by its owner (required by --k8s-token-file).
+fn write_token_file(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, content)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
 fn free_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind port: {e}"))?;
     let port = listener
@@ -375,15 +382,21 @@ pub fn run(root: &Path, args: &[String]) -> bool {
         }
         Ok(bin) => {
             let canary = "tachyk-sec-canary-9f8e7d6c5b4a";
-            let token_arg = format!("{canary}=admin");
+            let token_file = env::temp_dir().join(format!(
+                "tachyk-sectest-tokens-{}-{}",
+                std::process::id(),
+                canary.len()
+            ));
+            write_token_file(&token_file, &format!("{canary}=admin\n")).expect("write token file");
+            let token_file_arg = token_file.to_string_lossy().into_owned();
             if let (Ok(p_listen), Ok(p_k8s)) = (free_port(), free_port()) {
                 match LiveServer::spawn(
                     &bin,
                     &[
                         "--insecure-cleartext-http",
                         "--rbac",
-                        "--k8s-token",
-                        &token_arg,
+                        "--k8s-token-file",
+                        &token_file_arg,
                     ],
                     p_k8s,
                     p_listen,

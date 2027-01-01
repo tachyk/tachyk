@@ -10,7 +10,7 @@
 //! - `cargo xtask dco --range <base>..<head> [--allow-dependabot]`:
 //!   verify pull request commits carry matching DCO sign-offs.
 //! - `cargo xtask ci-scope`: classify a pull request for the CI fast path.
-//! - `cargo xtask api-auth-check [--base-url <url>] [--token <token>]`:
+//! - `cargo xtask api-auth-check [--base-url <url>] [--token-file <path>]`:
 //!   verify a live `tachyk serve` rejects unauthenticated Kubernetes API requests.
 //! - `cargo xtask helm-matrix [--report <path>] [--chart <name>]`:
 //!   run the Top-20 Helm compatibility matrix against ephemeral `tachyk dev` servers.

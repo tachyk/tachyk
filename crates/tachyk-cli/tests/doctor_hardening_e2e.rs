@@ -219,13 +219,16 @@ fn hardened_local_install_passes_critical_rules() {
         .unwrap();
     assert!(keygen.status.success());
     let audit = tmp.path().join("audit.jsonl");
+    let token_file = tmp.path().join("k8s-tokens");
+    fs::write(&token_file, "hardening-e2e-token=admin\n").unwrap();
+    chmod(&token_file, 0o600);
     let server = start(
         &data,
         tmp.path(),
         &[
             "--rbac",
-            "--k8s-token",
-            "hardening-e2e-token=admin",
+            "--k8s-token-file",
+            token_file.to_str().unwrap(),
             "--secrets-encryption-key-file",
             kek.to_str().unwrap(),
             "--audit-log",

@@ -800,6 +800,8 @@ chmod 0700 /var/lib/tachyk-data /var/lib/tachyk-pki /root/.kube
 /usr/local/bin/tachyk cert init --out /var/lib/tachyk-pki
 /usr/local/bin/tachyk secrets keygen --out /var/lib/tachyk-data/secrets.kek
 ADMIN_TOKEN="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+(umask 077 && printf '%s=admin\n' "$ADMIN_TOKEN" >/etc/tachyk-k8s-tokens )
+chmod 0600 /etc/tachyk-k8s-tokens
 nohup /usr/local/bin/tachyk \
   --data-dir /var/lib/tachyk-data \
   --tls-cert /var/lib/tachyk-pki/server.crt \
@@ -809,7 +811,7 @@ nohup /usr/local/bin/tachyk \
   --k8s-http 0.0.0.0:6443 \
   --tls-client-ca /var/lib/tachyk-pki/ca.crt \
   --rbac \
-  --k8s-token "${ADMIN_TOKEN}=admin" \
+  --k8s-token-file /etc/tachyk-k8s-tokens \
   --secrets-encryption-key-file /var/lib/tachyk-data/secrets.kek \
   --scheduler >/var/log/tachyk/serve.log 2>&1 &
 for i in $(seq 1 120); do

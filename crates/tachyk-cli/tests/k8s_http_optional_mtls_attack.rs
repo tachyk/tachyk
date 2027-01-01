@@ -138,6 +138,16 @@ fn start_server(tmp: &Path, pki: &Pki) -> Server {
     let (native_port, k8s_port) = free_ports();
     let log = tmp.join("serve.log");
     let log_file = std::fs::File::create(&log).unwrap();
+    let token_file = tmp.join("k8s-tokens");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &token_file,
+            format!("{ADMIN_TOKEN}=admin\n{VIEWER_TOKEN}=viewer\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let child = Command::new(tachyk_bin())
         .args([
             "--data-dir",
@@ -154,8 +164,8 @@ fn start_server(tmp: &Path, pki: &Pki) -> Server {
             "--tls-client-ca",
             pki.dir.join("ca.crt").to_str().unwrap(),
             "--rbac",
-            "--k8s-token",
-            &format!("{ADMIN_TOKEN}=admin,{VIEWER_TOKEN}=viewer"),
+            "--k8s-token-file",
+            token_file.to_str().unwrap(),
         ])
         .stdout(Stdio::from(log_file.try_clone().unwrap()))
         .stderr(Stdio::from(log_file))
