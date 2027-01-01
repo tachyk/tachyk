@@ -575,8 +575,8 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     Some(era * 146_097 + doe as i64 - 719_468)
 }
 
-fn current_utc_year_month() -> (i64, u32) {
-    let total_secs = (now_epoch_ns() / 1_000_000_000) as u64;
+fn utc_year(epoch_ns: u128) -> i64 {
+    let total_secs = (epoch_ns / 1_000_000_000) as u64;
     let days = (total_secs / 86_400) as i64;
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -586,8 +586,7 @@ fn current_utc_year_month() -> (i64, u32) {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32)
+    if m <= 2 { y + 1 } else { y }
 }
 
 fn format_rfc3339_utc_ns(epoch_ns: u128) -> String {
@@ -675,9 +674,17 @@ pub(crate) fn parse_rfc3339_to_epoch_ns(s: &str) -> Option<u128> {
     Some(u128::from(secs as u64) * 1_000_000_000 + u128::from(nanos))
 }
 
+// klog can be written in local time, which may be ahead of UTC. Allow for such
+// offsets as well as ordinary clock skew without moving recent logs back a year.
+const KLOG_FUTURE_SKEW_NS: u128 = 24 * 60 * 60 * 1_000_000_000;
+
+fn is_utc_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
 /// Extracts a UTC epoch-nanosecond timestamp from either an RFC3339 prefix or a Kubernetes
 /// klog prefix (`[IWEF]MMDD HH:MM:SS.uuuuuu ...`).
-fn extract_line_timestamp_ns(line: &str, ref_year: i64, ref_month: u32) -> Option<u128> {
+fn extract_line_timestamp_ns(line: &str, reference_ns: u128) -> Option<u128> {
     if has_rfc3339_prefix(line) {
         let token = line.split_whitespace().next()?;
         return parse_rfc3339_to_epoch_ns(token);
@@ -713,20 +720,27 @@ fn extract_line_timestamp_ns(line: &str, ref_year: i64, ref_month: u32) -> Optio
                 idx += 1;
             }
         }
-        // Handle Dec/Jan year rollover cleanly.
-        let year = if ref_month == 1 && month == 12 {
-            ref_year - 1
-        } else if ref_month == 12 && month == 1 {
-            ref_year + 1
-        } else {
-            ref_year
-        };
-        let days = days_from_civil(year, month, day)?;
-        let secs = days * 86_400 + (hour * 3_600 + minute * 60 + second) as i64;
-        if secs < 0 {
-            return None;
+        // klog omits the year. Choose the latest occurrence that is not after the
+        // reference time, allowing a small amount of future clock skew. Look back
+        // across up to eight years to find the previous February 29.
+        let ref_year = utc_year(reference_ns);
+        let latest = reference_ns.saturating_add(KLOG_FUTURE_SKEW_NS);
+        days_from_civil(ref_year, month, day)?;
+        for year in (ref_year - 8..=ref_year + 1).rev() {
+            if month == 2 && day == 29 && !is_utc_leap_year(year) {
+                continue;
+            }
+            let days = days_from_civil(year, month, day)?;
+            let secs = days * 86_400 + (hour * 3_600 + minute * 60 + second) as i64;
+            if secs < 0 {
+                return None;
+            }
+            let timestamp = u128::from(secs as u64) * 1_000_000_000 + u128::from(nanos);
+            if timestamp <= latest {
+                return Some(timestamp);
+            }
         }
-        return Some(u128::from(secs as u64) * 1_000_000_000 + u128::from(nanos));
+        return None;
     }
     None
 }
@@ -741,13 +755,30 @@ fn format_file_log_bytes(
     if raw.is_empty() {
         return String::new();
     }
+    format_file_log_bytes_at(
+        raw,
+        tail_lines,
+        since_cutoff_ns,
+        limit_bytes,
+        timestamps,
+        now_epoch_ns(),
+    )
+}
+
+fn format_file_log_bytes_at(
+    raw: &str,
+    tail_lines: Option<usize>,
+    since_cutoff_ns: Option<u128>,
+    limit_bytes: Option<usize>,
+    timestamps: bool,
+    reference_ns: u128,
+) -> String {
     let trailing_newline = raw.ends_with('\n');
-    let (ref_year, ref_month) = current_utc_year_month();
     let all_lines: Vec<&str> = raw.lines().collect();
     let lines: Vec<(&str, Option<u128>)> = if let Some(cutoff_ns) = since_cutoff_ns {
         let parsed: Vec<(&str, Option<u128>)> = all_lines
             .iter()
-            .map(|&l| (l, extract_line_timestamp_ns(l, ref_year, ref_month)))
+            .map(|&l| (l, extract_line_timestamp_ns(l, reference_ns)))
             .collect();
         let any_ts = parsed.iter().any(|(_, ts)| ts.is_some());
         if any_ts {
@@ -774,7 +805,7 @@ fn format_file_log_bytes(
             .into_iter()
             .map(|l| {
                 let ts = if timestamps {
-                    extract_line_timestamp_ns(l, ref_year, ref_month)
+                    extract_line_timestamp_ns(l, reference_ns)
                 } else {
                     None
                 };
@@ -4181,7 +4212,6 @@ mod exec_tests {
 
     #[test]
     fn file_logs_filter_by_since_time_and_since_seconds_for_klog_and_rfc3339() {
-        let (year, _) = current_utc_year_month();
         let mut raw = String::new();
         for i in 0..25u32 {
             let sec = 18 + (i * 200) / 1000;
@@ -4190,24 +4220,136 @@ mod exec_tests {
                 "I1224 14:57:{sec:02}.{usec:06}       1 logs_generator.go:76] {i} GET /api/v1/pods 200\n"
             ));
         }
-        let older_cutoff =
-            parse_rfc3339_to_epoch_ns(&format!("{year:04}-12-24T14:57:18.000000Z")).unwrap();
-        let recent_cutoff =
-            parse_rfc3339_to_epoch_ns(&format!("{year:04}-12-24T14:57:21.000000Z")).unwrap();
-        let older = format_file_log_bytes(&raw, None, Some(older_cutoff), None, false);
-        let recent = format_file_log_bytes(&raw, None, Some(recent_cutoff), None, false);
-        assert_eq!(older.lines().count(), 25);
-        assert_eq!(recent.lines().count(), 10);
-        assert!(recent.lines().count() < older.lines().count());
+        let older_cutoff = parse_rfc3339_to_epoch_ns("2026-12-24T14:57:18.000000Z").unwrap();
+        let recent_cutoff = parse_rfc3339_to_epoch_ns("2026-12-24T14:57:21.000000Z").unwrap();
+        for reference in [
+            "2026-12-24T14:57:24Z",
+            "2026-12-31T23:59:59Z",
+            "2027-01-01T00:00:00Z",
+            "2027-01-01T00:05:00Z",
+            "2027-02-15T12:00:00Z",
+            "2027-12-20T12:00:00Z",
+        ] {
+            let now = parse_rfc3339_to_epoch_ns(reference).unwrap();
+            let older = format_file_log_bytes_at(&raw, None, Some(older_cutoff), None, false, now);
+            let recent =
+                format_file_log_bytes_at(&raw, None, Some(recent_cutoff), None, false, now);
+            assert_eq!(older.lines().count(), 25, "reference: {reference}");
+            assert_eq!(recent.lines().count(), 10, "reference: {reference}");
+            assert!(recent.lines().count() < older.lines().count());
 
-        // Verify RFC3339-prefixed lines also filter accurately.
-        let rfc_raw = "2026-12-24T14:57:18.100000000Z line0\n2026-12-24T14:57:20.500000000Z line1\n2026-12-24T14:57:22.900000000Z line2\n";
-        let mid = parse_rfc3339_to_epoch_ns("2026-12-24T14:57:20.000000000Z").unwrap();
-        let filtered = format_file_log_bytes(rfc_raw, None, Some(mid), None, false);
-        let lines: Vec<&str> = filtered.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].ends_with("line1"));
-        assert!(lines[1].ends_with("line2"));
+            let since_seconds = (now - recent_cutoff) / 1_000_000_000;
+            let relative_cutoff = now.saturating_sub(since_seconds * 1_000_000_000);
+            let relative =
+                format_file_log_bytes_at(&raw, None, Some(relative_cutoff), None, false, now);
+            assert_eq!(relative, recent, "reference: {reference}");
+
+            let stamped = format_file_log_bytes_at(&raw, Some(1), None, None, true, now);
+            assert!(
+                stamped.starts_with("2026-12-24T14:57:22.800000000Z "),
+                "reference: {reference}, got: {stamped}"
+            );
+
+            // Verify RFC3339-prefixed lines also filter accurately.
+            let rfc_raw = "2026-12-24T14:57:18.100000000Z line0\n2026-12-24T14:57:20.500000000Z line1\n2026-12-24T14:57:22.900000000Z line2\n";
+            let mid = parse_rfc3339_to_epoch_ns("2026-12-24T14:57:20.000000000Z").unwrap();
+            let filtered = format_file_log_bytes_at(rfc_raw, None, Some(mid), None, false, now);
+            let lines: Vec<&str> = filtered.lines().collect();
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].ends_with("line1"));
+            assert!(lines[1].ends_with("line2"));
+        }
+    }
+
+    #[test]
+    fn klog_year_inference_handles_year_boundaries_and_clock_skew() {
+        let cases = [
+            (
+                "2027-01-01T00:00:01Z",
+                "I1231 23:59:59.500000 1 main.go:1] previous year",
+                "2026-12-31T23:59:59.500000000Z",
+            ),
+            (
+                "2027-01-01T00:00:00Z",
+                "W0101 00:00:00 1 main.go:1] new year",
+                "2027-01-01T00:00:00.000000000Z",
+            ),
+            (
+                "2027-01-02T12:00:00Z",
+                "E1115 08:30:00 1 main.go:1] older than December",
+                "2026-11-15T08:30:00.000000000Z",
+            ),
+            (
+                "2027-02-15T12:00:00Z",
+                "F1231 23:00:00 1 main.go:1] read after January",
+                "2026-12-31T23:00:00.000000000Z",
+            ),
+            (
+                "2026-12-31T23:59:59Z",
+                "I0101 00:00:02 1 main.go:1] skewed into next year",
+                "2027-01-01T00:00:02.000000000Z",
+            ),
+            (
+                "2026-12-31T23:59:59Z",
+                "I1231 23:59:59.100000 1 main.go:1] fractional skew",
+                "2026-12-31T23:59:59.100000000Z",
+            ),
+            (
+                "2026-06-15T12:00:00Z",
+                "I0615 12:00:05 1 main.go:1] same-day skew",
+                "2026-06-15T12:00:05.000000000Z",
+            ),
+            (
+                "2026-12-15T12:00:00Z",
+                "I0105 12:00:00 1 main.go:1] earlier January",
+                "2026-01-05T12:00:00.000000000Z",
+            ),
+            (
+                "2026-06-15T12:00:00Z",
+                "I0616 12:00:00 1 main.go:1] skew limit",
+                "2026-06-16T12:00:00.000000000Z",
+            ),
+            (
+                "2026-06-15T12:00:00Z",
+                "I0616 12:00:00.000001 1 main.go:1] beyond skew limit",
+                "2025-06-16T12:00:00.000001000Z",
+            ),
+            (
+                "2028-02-28T23:59:59Z",
+                "I0229 00:00:01 1 main.go:1] skewed leap day",
+                "2028-02-29T00:00:01.000000000Z",
+            ),
+            (
+                "2029-03-01T00:00:00Z",
+                "I0229 10:00:00 1 main.go:1] previous leap day",
+                "2028-02-29T10:00:00.000000000Z",
+            ),
+            (
+                "2101-01-01T00:00:00Z",
+                "I0229 10:00:00 1 main.go:1] leap day across century",
+                "2096-02-29T10:00:00.000000000Z",
+            ),
+        ];
+        for (reference, line, expected) in cases {
+            let now = parse_rfc3339_to_epoch_ns(reference).unwrap();
+            let parsed = extract_line_timestamp_ns(line, now).unwrap();
+            assert_eq!(
+                format_rfc3339_utc_ns(parsed),
+                expected,
+                "line: {line}, reference: {reference}"
+            );
+        }
+        let now = parse_rfc3339_to_epoch_ns("2027-01-01T00:01:00Z").unwrap();
+        let raw = "I1231 23:58:00 1 main.go:1] old\nI1231 23:59:59 1 main.go:1] recent\nI0101 00:00:30 1 main.go:1] new\n";
+        let cutoff = parse_rfc3339_to_epoch_ns("2026-12-31T23:59:00Z").unwrap();
+        assert_eq!(
+            format_file_log_bytes_at(raw, None, Some(cutoff), None, false, now),
+            "I1231 23:59:59 1 main.go:1] recent\nI0101 00:00:30 1 main.go:1] new\n"
+        );
+        assert_eq!(
+            extract_line_timestamp_ns("I1301 00:00:00 invalid", now),
+            None
+        );
     }
 
     #[tokio::test]
