@@ -53,6 +53,10 @@ At startup `RuntimeCapabilities::probe()` selects the strongest working backend 
 - **Projected & Downward API Volumes + Env Expansion:** Standalone `downwardAPI` volumes (`fieldRef` and `resourceFieldRef` with `divisor`), combined `projected` volumes (`configMap`, `secret`, `downwardAPI`, `serviceAccountToken`) using atomic `..data` symlink swaps, and `env.rs` resolving `envFrom`, `valueFrom`, and Kubernetes `$(VAR_NAME)` / `$(LITERAL)` expansion across container `env`, `command`, and `args`.
 - **Tests:** `crates/tachyk-agent/tests/agent_e2e.rs` plus unit tests across `volumes.rs`, `env.rs`, `csi.rs`, `probes.rs`, `streams.rs`, `runtime.rs`, and `oci_image.rs`.
 
+## Workload directory permissions
+
+The agent gives its work directory and the pod, container, root filesystem, and volume parent directories below it read and execute permissions for group and other users, even when the agent runs with a restrictive umask such as `077`. It adds no write permissions and does not follow symbolic links inside the work directory. The process umask remains unchanged. Directories above the agent's work directory keep their permissions, and private Secret volumes and projected secret files keep their restricted modes.
+
 ## Workload file descriptor limits and pod addresses
 
 OCI workload containers start with a soft `RLIMIT_NOFILE` of 4096 and a hard limit of 1048576, so workloads such as Memcached can raise their own open-file limit.

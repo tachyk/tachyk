@@ -596,6 +596,61 @@ pub(crate) fn ensure_container_traversable_dir(dir: &Path) {
 #[cfg(not(unix))]
 pub(crate) fn ensure_container_traversable_dir(_dir: &Path) {}
 
+/// Make an agent-owned directory readable and traversable without following a
+/// symbolic link. This adds no write permission and does not change the
+/// process-wide umask, so private files retain their restrictive modes.
+#[cfg(unix)]
+pub(crate) fn set_agent_traversable_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    let mode = file.metadata()?.permissions().mode() & 0o7777;
+    if mode & 0o055 != 0o055 {
+        file.set_permissions(fs::Permissions::from_mode(mode | 0o055))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_agent_traversable_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Create a workload directory path and make every level below the agent's
+/// work directory traversable, including intermediate pod directories.
+/// Directories above the configured work directory are left unchanged.
+pub(crate) fn prepare_container_workdir_dirs(work_root: &Path, dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let Ok(relative) = dir.strip_prefix(work_root) else {
+        ensure_container_traversable_dir(dir);
+        return Ok(());
+    };
+    // The configured work directory itself may be an operator-provided symlink.
+    #[cfg(unix)]
+    let mut current = fs::canonicalize(work_root)?;
+    #[cfg(not(unix))]
+    let mut current = work_root.to_path_buf();
+    set_agent_traversable_dir(&current)?;
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                set_agent_traversable_dir(&current)?;
+            }
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "workload directory contains an invalid path component",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -> io::Result<()> {
     materialize_pod_volumes_with_fs_group(volumes_root, volumes, None)
 }
@@ -1027,8 +1082,7 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| sanitize_path_component(&pod.name));
-    fs::create_dir_all(workdir)?;
-    ensure_container_traversable_dir(workdir);
+    prepare_container_workdir_dirs(work_root, workdir)?;
     materialize_volumes_from_env(volumes_dir, &pod.runtime_spec.env)?;
 
     let combined_log = pod
@@ -1944,12 +1998,29 @@ pub fn prepare_shared_rootfs_template(template_dir: &Path) -> io::Result<SharedR
     let mut host_bind_mounts = Vec::new();
 
     if marker.exists() {
+        set_agent_traversable_dir(template_dir)?;
+        for sub in ["proc", "dev", "tmp", "work"] {
+            let dir = template_dir.join(sub);
+            if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                set_agent_traversable_dir(&dir)?;
+            }
+        }
         for host_dir in HOST_SYSTEM_DIRS {
             let host_path = Path::new(host_dir);
             if let Ok(meta) = fs::symlink_metadata(host_path)
                 && !meta.file_type().is_symlink()
                 && meta.is_dir()
             {
+                let mut current = template_dir.to_path_buf();
+                for component in Path::new(host_dir).components() {
+                    if let std::path::Component::Normal(part) = component {
+                        current.push(part);
+                        if !fs::symlink_metadata(&current).is_ok_and(|m| m.is_dir()) {
+                            break;
+                        }
+                        set_agent_traversable_dir(&current)?;
+                    }
+                }
                 host_bind_mounts.push((*host_dir).to_string());
             }
         }
@@ -1960,8 +2031,11 @@ pub fn prepare_shared_rootfs_template(template_dir: &Path) -> io::Result<SharedR
     }
 
     fs::create_dir_all(template_dir)?;
+    set_agent_traversable_dir(template_dir)?;
     for sub in ["proc", "dev", "tmp", "work"] {
-        fs::create_dir_all(template_dir.join(sub))?;
+        let dir = template_dir.join(sub);
+        fs::create_dir_all(&dir)?;
+        set_agent_traversable_dir(&dir)?;
     }
     for host_dir in HOST_SYSTEM_DIRS {
         let host_path = Path::new(host_dir);
@@ -1978,6 +2052,13 @@ pub fn prepare_shared_rootfs_template(template_dir: &Path) -> io::Result<SharedR
             }
         } else if meta.is_dir() {
             fs::create_dir_all(&target)?;
+            let mut current = template_dir.to_path_buf();
+            for component in Path::new(host_dir).components() {
+                if let std::path::Component::Normal(part) = component {
+                    current.push(part);
+                    set_agent_traversable_dir(&current)?;
+                }
+            }
             host_bind_mounts.push((*host_dir).to_string());
         }
     }
@@ -2003,6 +2084,9 @@ pub fn prepare_overlay_rootfs(lowerdir: &Path, pod_workdir: &Path) -> io::Result
         fs::create_dir_all(&upper)?;
         fs::create_dir_all(&work)?;
         fs::create_dir_all(&merged)?;
+        for dir in [&overlay_root, &upper, &work, &merged] {
+            set_agent_traversable_dir(dir)?;
+        }
 
         let try_metacopy = probe_overlayfs_metacopy_supported();
         let candidates: Vec<String> = if try_metacopy {
@@ -2141,6 +2225,17 @@ pub fn idmap_rootfs_for_userns(rootfs: &Path, dest: &Path) -> io::Result<()> {
         return Err(io::Error::other(
             "idmapped root filesystem destination is a symlink",
         ));
+    }
+    if let Some(parent) = dest.parent().filter(|p| {
+        p.file_name()
+            .is_some_and(|n| n == "volumes-userns" || n == "userns-layers")
+    }) {
+        set_agent_traversable_dir(parent)?;
+    }
+    // On a restarted container this may still be an existing mounted view.
+    // Only set permissions on the underlying directory before mounting.
+    if !path_is_mountpoint(dest) {
+        set_agent_traversable_dir(dest)?;
     }
     let root_c = CString::new(rootfs.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -2355,6 +2450,7 @@ fn ensure_userns_bind_mount_targets(root: &Path, config_json: &str) -> io::Resul
                         fs::File::create(&current)?;
                     } else {
                         fs::create_dir(&current)?;
+                        set_agent_traversable_dir(&current)?;
                     }
                 }
                 Err(err) => return Err(err),
@@ -2492,6 +2588,7 @@ fn mount_overlay_with_idmapped_layers(overlay: &Path, workdir: &Path) -> io::Res
     let layers = workdir.join("userns-layers");
     detach_user_namespace_mounts(workdir);
     fs::create_dir_all(&layers)?;
+    set_agent_traversable_dir(&layers)?;
 
     let result = (|| {
         let mut mapped_layers = 0usize;
@@ -2554,6 +2651,9 @@ fn mount_overlay_with_idmapped_layers(overlay: &Path, workdir: &Path) -> io::Res
             return Err(io::Error::other(
                 "user namespace root filesystem destination is a symlink",
             ));
+        }
+        if !path_is_mountpoint(&dest) {
+            set_agent_traversable_dir(&dest)?;
         }
         // OverlayFS does not allow two mounts to share one writable upper directory.
         detach_mount_path(overlay);

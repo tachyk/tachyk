@@ -1777,6 +1777,9 @@ pub fn try_prepare_composefs_rootfs(
         fs::create_dir_all(&upper)?;
         fs::create_dir_all(&work)?;
         fs::create_dir_all(&merged)?;
+        for dir in [&cfs_root, &erofs_ro, &upper, &work, &merged] {
+            crate::runtime::set_agent_traversable_dir(dir)?;
+        }
 
         // Attempt read-only EROFS mount via loop device or direct erofs mount.
         let erofs_mounted = try_mount_erofs_readonly(&image.erofs_path, &erofs_ro);
