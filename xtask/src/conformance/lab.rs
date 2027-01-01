@@ -800,8 +800,7 @@ chmod 0700 /var/lib/tachyk-data /var/lib/tachyk-pki /root/.kube
 /usr/local/bin/tachyk cert init --out /var/lib/tachyk-pki
 /usr/local/bin/tachyk secrets keygen --out /var/lib/tachyk-data/secrets.kek
 ADMIN_TOKEN="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
-umask 077
-printf '%s=admin\n' "$ADMIN_TOKEN" >/etc/tachyk-k8s-tokens
+(umask 077 && printf '%s=admin\n' "$ADMIN_TOKEN" >/etc/tachyk-k8s-tokens )
 chmod 0600 /etc/tachyk-k8s-tokens
 nohup /usr/local/bin/tachyk \
   --data-dir /var/lib/tachyk-data \
