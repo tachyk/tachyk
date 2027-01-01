@@ -11,7 +11,7 @@
 //! run's label.
 
 use base64::Engine as _;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -72,11 +72,7 @@ fn sanitize_id(raw: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
-    if s.is_empty() {
-        "local".into()
-    } else {
-        s
-    }
+    if s.is_empty() { "local".into() } else { s }
 }
 
 fn can_delete_server(id: i64, name: &str, labels: &Map<String, Value>) -> Result<(), String> {
