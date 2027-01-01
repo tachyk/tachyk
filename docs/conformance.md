@@ -173,7 +173,9 @@ with `concurrency: 1` and the `conformance` GitHub Environment:
 4. `cargo xtask conformance-lab run` installs the build, initializes cluster
    PKI (`tachyk cert init`), secrets-at-rest encryption (`tachyk secrets keygen`),
    and RBAC with a per-run random bearer token, starts one control plane and
-   two mTLS workers with the VXLAN overlay, waits for three Ready nodes, checks
+   two mTLS workers with the VXLAN overlay (the admin kubeconfig is written with
+   mode `0600`; the original umask is restored before starting the agent and
+   network processes), waits for three Ready nodes, checks
    DNS with a restricted preflight pod (retrying once after 15 seconds),
    and runs `hydrophone --conformance` with
    `registry.k8s.io/conformance:v1.38.0`. If the diagnostic preflight still fails, the lab logs a warning
