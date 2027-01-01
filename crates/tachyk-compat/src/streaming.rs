@@ -4181,7 +4181,13 @@ mod exec_tests {
 
     #[test]
     fn file_logs_filter_by_since_time_and_since_seconds_for_klog_and_rfc3339() {
-        let (year, _) = current_utc_year_month();
+        let (current_year, current_month) = current_utc_year_month();
+        // A December klog entry read in January belongs to the previous year.
+        let year = if current_month == 1 {
+            current_year - 1
+        } else {
+            current_year
+        };
         let mut raw = String::new();
         for i in 0..25u32 {
             let sec = 18 + (i * 200) / 1000;
