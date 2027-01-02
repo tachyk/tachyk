@@ -820,6 +820,7 @@ for i in $(seq 1 120); do
 done
 curl --cacert /var/lib/tachyk-pki/ca.crt -sf https://127.0.0.1:6443/healthz >/dev/null
 CA_B64="$(base64 -w0 /var/lib/tachyk-pki/ca.crt)"
+previous_umask=$(umask)
 umask 077
 cat >/root/.kube/config <<KCFG
 apiVersion: v1
@@ -840,6 +841,9 @@ users:
   user:
     token: ${ADMIN_TOKEN}
 KCFG
+chmod 0600 /root/.kube/config
+# The agent and network process must create traversable root filesystems.
+umask "$previous_umask"
 unset ADMIN_TOKEN
 NIC=$(ip route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -n1)
 nohup /usr/local/bin/tachyk \
