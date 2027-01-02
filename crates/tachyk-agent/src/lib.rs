@@ -237,7 +237,7 @@ pub struct NodeAgent {
 
 impl NodeAgent {
     pub fn new(cfg: AgentConfig) -> Result<Arc<Self>, AgentError> {
-        std::fs::create_dir_all(&cfg.work_dir)?;
+        crate::runtime::prepare_container_workdir_dirs(&cfg.work_dir, &cfg.work_dir)?;
         let caps = RuntimeCapabilities::probe();
         let backend = caps.select_backend(cfg.runtime_mode);
         let detected = detect_host_resources();
@@ -2135,6 +2135,17 @@ impl NodeAgent {
 
         let pod_workdir = pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name);
         let volumes_dir = pod_workdir.join("volumes");
+        if let Err(err) =
+            crate::runtime::prepare_container_workdir_dirs(&self.cfg.work_dir, &pod_workdir)
+        {
+            eprintln!("tachyk-agent [ERROR] pod={key} stage=workdir error={err}");
+            pod.phase = PodPhase::Failed;
+            pod.runtime_status.exit_code = Some(-1);
+            pod.runtime_status.reason = Some("CreateContainerConfigError".to_string());
+            pod.runtime_status.message = Some(format!("cannot prepare pod work directory: {err}"));
+            self.report_pod_status(&key, &pod).await;
+            return;
+        }
         if let Err(err) = self
             .prepare_image_volumes(&volumes_dir, &pod.runtime_spec.env)
             .await
@@ -3200,6 +3211,19 @@ impl NodeAgent {
             let (sidecar_cancel_tx, sidecar_handles) = {
                 let pod_workdir = pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name);
                 let volumes_dir = pod_workdir.join("volumes");
+                if let Err(err) =
+                    crate::runtime::prepare_container_workdir_dirs(&self.cfg.work_dir, &pod_workdir)
+                {
+                    eprintln!("tachyk-agent [ERROR] pod={key} stage=workdir error={err}");
+                    pod.phase = PodPhase::Failed;
+                    pod.runtime_status.exit_code = Some(-1);
+                    pod.runtime_status.reason = Some("CreateContainerConfigError".to_string());
+                    pod.runtime_status.message =
+                        Some(format!("cannot prepare pod work directory: {err}"));
+                    self.report_pod_status(&key, &pod).await;
+                    self.readiness.remove(&key).await;
+                    return;
+                }
                 if let Err(err) = self
                     .prepare_image_volumes(&volumes_dir, &pod.runtime_spec.env)
                     .await
@@ -5122,5 +5146,200 @@ mod stale_pending_put_tests {
             "pod assigned to another node must be cleaned up"
         );
         assert!(!agent.running.lock().await.contains_key(&key));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod restrictive_umask_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "TACHYK_RESTRICTIVE_UMASK_TEST_CHILD";
+
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    fn assert_traversable(path: &std::path::Path) {
+        assert_eq!(
+            mode(path) & 0o555,
+            0o555,
+            "{} has mode {:o}",
+            path.display(),
+            mode(path)
+        );
+        assert_eq!(
+            mode(path) & 0o022,
+            0,
+            "{} must not be writable by group or others",
+            path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_prepares_traversable_pod_dirs_under_umask_077() {
+        // umask is process-wide, so run the actual checks in a child process.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "restrictive_umask_tests::agent_prepares_traversable_pod_dirs_under_umask_077",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "child test did not run"
+            );
+            return;
+        }
+
+        unsafe {
+            libc::umask(0o077);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let private_parent = tmp.path().join("private-parent");
+        std::fs::create_dir(&private_parent).unwrap();
+        let work = private_parent.join("pods");
+
+        let agent = NodeAgent::new(AgentConfig {
+            work_dir: work.clone(),
+            runtime_mode: crate::runtime::RuntimeMode::LinuxNs,
+            ..AgentConfig::default()
+        })
+        .unwrap();
+        assert_traversable(&work);
+
+        for multi in [false, true] {
+            let mut pod = Pod {
+                namespace: "default".to_string(),
+                name: if multi {
+                    "multi".into()
+                } else {
+                    "single".into()
+                },
+                ..Pod::default()
+            };
+            pod.runtime_spec.command = vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()];
+            pod.runtime_spec.env.insert(
+                "TACHYK_VOLUMES_JSON".into(),
+                serde_json::json!([
+                    {"name":"data","kind":"emptyDir"},
+                    {"name":"creds","kind":"files","files":[
+                        {"path":"token","content_b64":"c2VjcmV0","mode":256}
+                    ]}
+                ])
+                .to_string(),
+            );
+            let pod_dir = crate::runtime::pod_workdir_path(&work, &pod.namespace, &pod.name);
+            let containers = vec![ContainerSpecInput {
+                name: "main".into(),
+                image: String::new(),
+                command: pod.runtime_spec.command.clone(),
+                args: vec![],
+                env: Default::default(),
+                working_dir: None,
+                volume_mounts: vec![],
+                restart_policy: None,
+            }];
+            let key = format!("pods/default/{}", pod.name);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let mut runner = if multi {
+                tokio::spawn(
+                    agent
+                        .clone()
+                        .run_multi_container_pod_lifecycle(key, pod, containers, cancel_rx),
+                )
+            } else {
+                tokio::spawn(agent.clone().run_pod_lifecycle(key, pod, cancel_rx))
+            };
+            // Wait until the container has created its log before inspecting.
+            let container_dir = if multi {
+                pod_dir.join("containers").join("main")
+            } else {
+                pod_dir.clone()
+            };
+            let mut started = false;
+            for _ in 0..100 {
+                if (if multi {
+                    container_dir.join("output.log")
+                } else {
+                    container_dir.join("stdout.log")
+                })
+                .exists()
+                    || runner.is_finished()
+                {
+                    started = (if multi {
+                        container_dir.join("output.log")
+                    } else {
+                        container_dir.join("stdout.log")
+                    })
+                    .exists();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(started, "agent did not start pod (multi={multi})");
+            assert_traversable(&pod_dir);
+            assert_traversable(&container_dir);
+            if multi {
+                assert_traversable(&pod_dir.join("containers"));
+            }
+            assert_traversable(&pod_dir.join("volumes"));
+            let secret = pod_dir.join("volumes/creds/token");
+            assert_eq!(mode(&secret), 0o400);
+            let _ = cancel_tx.send(true);
+            if tokio::time::timeout(Duration::from_secs(3), &mut runner)
+                .await
+                .is_err()
+            {
+                runner.abort();
+            }
+
+            let overlay =
+                crate::runtime::prepare_overlay_rootfs(tmp.path(), &container_dir).unwrap();
+            assert_traversable(&container_dir.join("overlay"));
+            assert_traversable(&container_dir.join("overlay/upper"));
+            assert_traversable(&container_dir.join("overlay/work"));
+            if overlay.mounted_overlay {
+                crate::runtime::unmount_overlay_rootfs(&overlay.root_path);
+            }
+        }
+
+        let template = work.join(".rootfs-template");
+        crate::runtime::prepare_shared_rootfs_template(&template).unwrap();
+        assert_traversable(&template);
+        assert_traversable(&template.join("tmp"));
+
+        // Existing restrictive pod directories are repaired on restart.
+        let old = work.join("old-pod");
+        let old_container = old.join("containers/main");
+        std::fs::create_dir_all(&old_container).unwrap();
+        assert_eq!(mode(&old), 0o700);
+        crate::runtime::prepare_container_workdir_dirs(&work, &old_container).unwrap();
+        assert_traversable(&old);
+        assert_traversable(&old.join("containers"));
+        assert_traversable(&old_container);
+
+        // Do not change directories outside the agent's work directory,
+        // including through a symbolic link.
+        assert_eq!(mode(&private_parent), 0o700);
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("link")).unwrap();
+        assert!(crate::runtime::set_agent_traversable_dir(&work.join("link")).is_err());
+        assert_eq!(mode(&outside), 0o700);
     }
 }
